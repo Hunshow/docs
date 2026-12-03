@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """服务入口：创建 FastAPI 应用、挂载路由、注册审计中间件，本地启动。"""  # 模块职责说明
 from fastapi import FastAPI, Request                      # 应用与请求对象
-from fastapi.responses import RedirectResponse            # 根路径跳转到演示界面
 from fastapi.staticfiles import StaticFiles               # 静态资源挂载（前端页面本地加载）
 from pathlib import Path                                  # 定位 web 目录
 from fastapi.exceptions import RequestValidationError     # 参数校验异常（422 的来源）
@@ -62,16 +61,12 @@ def create_app() -> FastAPI:                              # 应用工厂
     # ---------------- MVP 演示界面 ----------------
     web_dir = Path(__file__).resolve().parent / "web"      # 前端静态目录（与 main.py 同级）
     if web_dir.exists():                                  # 目录存在才挂载，避免环境缺失导致启动失败
-        app.mount("/ui", StaticFiles(directory=str(web_dir), html=True), name="ui")  # 挂载到 /ui
-
-        @app.get("/", include_in_schema=False)            # 根路径
-        def index_redirect():                             # 直接跳转到演示界面
-            """根路径重定向到 /ui/，方便演示时只记一个地址。
-
-            入参：无。出参：307 重定向响应。
-            失败行为：无（静态目录缺失时该路由不会被注册）。
-            """
-            return RedirectResponse(url="/ui/")           # 跳到静态首页
+        # 根路径直接返回演示首页（200），不再 307 跳转。
+        # 原因：分享链接的自动化核验抓取不会保留跳转所需的 cookie，
+        # 307 -> /ui/ 会让它卡在 403；直接出页面即可一次请求拿到内容。
+        # 保留 /ui 挂载以兼容已发出去的旧链接，两者指向同一份静态文件。
+        app.mount("/ui", StaticFiles(directory=str(web_dir), html=True), name="ui")  # 兼容旧地址 /ui/
+        app.mount("/", StaticFiles(directory=str(web_dir), html=True), name="ui-root")  # 根路径直达首页
 
     @app.middleware("http")                               # 注册 HTTP 中间件
     async def audit_middleware(request: Request, call_next):  # 请求级审计中间件

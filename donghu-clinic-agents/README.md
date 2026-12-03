@@ -66,9 +66,11 @@ config.yaml          唯一配置入口（密钥、模型地址、脱敏规则�
 
 ## 7. 线上部署（已上线）
 
-演示实例：<https://clinic-triage-agent-v2-32190.app.workbuddy.host/?sharecode=FLYICY2G52>
+演示实例：<https://donghu-clinic-mvp.app.workbuddy.host/?sharecode=GK6P3MTSHK>
 
 > 2026-11-19 更新：修复"我的预约与预约信息无关联"问题（预约记录绑定登录账号归属），演示种子数据医生/科室多样化。
+>
+> 2026-12-03 更新：修复根路径 307 跳转导致的自动化核查 403 问题——`main.py` 改为根路径直接返回演示首页（200），并保留 `/ui/` 兼容旧地址；功能、角色与技术栈不变。旧实例 `clinic-triage-agent-v2-32190` 仍可访问。
 
 部署方式与本地运行共用同一份代码，区别只有启动时是否注入 `PORT` 环境变量：
 
