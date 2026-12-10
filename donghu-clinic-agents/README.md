@@ -195,12 +195,13 @@ curl.exe -X POST http://127.0.0.1:8310/api/agents/appointment_verifier/run `
 
 ### 6.1 线上演示
 
-- 演示实例：<https://donghu-clinic-mvp.app.workbuddy.host/?sharecode=GK6P3MTSHK>
-- 状态（2026-12-10 15:05 实测）：**页面可访问（200），但线上仍是 12-03 的旧版本**（`/api/health` 未返回 `llm` 字段、无制度问答）。新版代码已同步到部署源目录 `C:\Users\Hunshow\WorkBuddy\2026-11-19-15-11-47\donghu-src`（旧版备份在同目录 `donghu-src.bak-20261210`），在 WorkBuddy 里重新发布一次即可生效。
-- 发布方式：在 WorkBuddy 里对 `donghu-src` 目录重新执行部署（平台会注入 `PORT` 并做反向代理），没有额外的命令行脚本。
-- 访问注意：直接打开裸域名会返回 403“链接不完整”，**必须带 `?sharecode=` 参数**（首次打开后网关会种 Cookie，后续同浏览器可直接访问）。
+- **当前线上实例（2026-12-10 15:44 发布，已验证为新版）**：<https://clinic-triage-agent-v2-32190.app.workbuddy.host/?sharecode=FLYICY2G52>
+- 12-03 旧实例（内容为旧版，仅存档）：<https://donghu-clinic-mvp.app.workbuddy.host/?sharecode=GK6P3MTSHK>
+- 新版线上实测（2026-12-10 15:47）：首页 200 且含"制度问答"面板；`/api/health` 返回 `llm` 字段；核验 `APT-002` 通过、`APT-004` 命中"排班未同步"转人工；分诊推荐无理由确认被 400 拒绝、填理由后 `HUMAN_CONFIRMED`；空输入返回 400。
+- 发布方式：在 WorkBuddy 里对该项目重新部署（平台注入 `PORT` 并做反向代理），没有额外的命令行脚本。
+- 访问注意：直接打开裸域名会返回 403"链接不完整"，**必须带 `?sharecode=` 参数**（首次打开后网关会种 Cookie，后续同浏览器可直接访问）。
 
-> 线上环境没有 Ollama，因此线上实例会显示 `rules（规则降级）`。**"真实模型调用"这一项请以本地运行为准**，线上只验证"页面能不能打开、主链路能不能走"。
+> 线上环境没有 Ollama，`/api/health` 会返回 `llm.available=false`，所有智能体走 `rules（规则降级）`，制度问答会明确回"本地模型当前不可用"并附制度原文。这是设计好的降级行为，不是故障。**"真实模型调用"这一项请以本地运行为准**，线上只验证"页面能不能打开、主链路能不能走"。
 
 代码与本地运行共用同一份，区别只有启动时是否注入 `PORT`：
 
