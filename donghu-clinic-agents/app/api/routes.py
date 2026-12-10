@@ -242,8 +242,8 @@ def api_forecast(request: Request):                       # 处理查询
 
 class FeedbackBody(BaseModel):                            # 异常反馈请求体
     """异常反馈请求体：apt_id 关联预约；reason 异常说明（可为空，留空也留痕）。"""
-    apt_id: str                                           # 关联预约号
-    reason: str = ""                                      # 异常说明
+    apt_id: str = Field(max_length=32)                    # 关联预约号（限长，防超长入库）
+    reason: str = Field(default="", max_length=500)       # 异常说明（限长，审计只存摘要）
 
 @router_staff.post("/feedback")                           # 科室医护反馈分诊异常
 def api_feedback(body: FeedbackBody, request: Request):   # 处理反馈

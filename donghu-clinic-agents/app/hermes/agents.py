@@ -243,7 +243,8 @@ class KnowledgeQAAgent(HermesAgent):                     # 制度/流程问答�
         if not refs:                                     # 资料里没有相关内容
             return {**base, "summary": "资料中未找到相关依据，建议转人工确认",  # 不编造
                     "answer": "资料中未找到相关依据，建议转人工确认。",  # 明确说不知道
-                    "answered": False, "refusal": "no_reference"}  # 标记原因
+                    "answered": False, "refusal": "no_reference",  # 标记原因
+                    "llm": {"called": False, "reason": "检索无资料，未送模型生成回答"}}  # 证据：确实没调
         if mode != "llm":                                # 模型不可用
             return {**base, "summary": "本地模型不可用，无法生成回答（已附检索到的制度原文）",  # 如实说明
                     "answer": "本地模型当前不可用，无法生成回答。已为你检索到相关制度原文，请以引用内容为准。",  # 降级文案
