@@ -196,8 +196,9 @@ curl.exe -X POST http://127.0.0.1:8310/api/agents/appointment_verifier/run `
 ### 6.1 线上演示
 
 - 演示实例：<https://donghu-clinic-mvp.app.workbuddy.host/?sharecode=GK6P3MTSHK>
-- 状态（2026-12-10 14:45 实测）：**502，后端实例未运行**。网关本身正常（不带 sharecode 返回 403"链接不完整"），需要重新发布一次才能恢复。
-- 发布方式：在 WorkBuddy 里对 `donghu-clinic-agents` 目录重新执行部署（平台会注入 `PORT` 并做反向代理），没有额外的命令行脚本。
+- 状态（2026-12-10 15:05 实测）：**页面可访问（200），但线上仍是 12-03 的旧版本**（`/api/health` 未返回 `llm` 字段、无制度问答）。新版代码已同步到部署源目录 `C:\Users\Hunshow\WorkBuddy\2026-11-19-15-11-47\donghu-src`（旧版备份在同目录 `donghu-src.bak-20261210`），在 WorkBuddy 里重新发布一次即可生效。
+- 发布方式：在 WorkBuddy 里对 `donghu-src` 目录重新执行部署（平台会注入 `PORT` 并做反向代理），没有额外的命令行脚本。
+- 访问注意：直接打开裸域名会返回 403“链接不完整”，**必须带 `?sharecode=` 参数**（首次打开后网关会种 Cookie，后续同浏览器可直接访问）。
 
 > 线上环境没有 Ollama，因此线上实例会显示 `rules（规则降级）`。**"真实模型调用"这一项请以本地运行为准**，线上只验证"页面能不能打开、主链路能不能走"。
 
