@@ -6,7 +6,7 @@ import re                                                 # 正则：诊断接�
 import threading                                          # 推荐确认状态的并发锁
 from typing import Dict, Any, Optional                    # 类型标注
 from fastapi import APIRouter, Request, Body             # 路由、请求对象与原始请求体
-from pydantic import BaseModel                            # 请求体模型
+from pydantic import BaseModel, Field                     # 请求体模型与字段约束
 from app.response import ok_response, ok_json, err_response, err_body  # 统一响应（含带响应头版本）
 from app.security.auth import (login, require_identity, get_identity,  # 鉴权、权限卡点、诊断用身份解析
                                extract_candidates, AUTH_COOKIE_NAME)  # 候选令牌抽取与 Cookie 名
@@ -272,22 +272,25 @@ AGENT_ACTIONS = {                                         # 智能体 → 所需
     "flow_forecaster": "view_forecast",                   # 预判：医护/管理员
     "triage_advisor": "view_recommend",                   # 推荐：护士/医护/管理员
     "collab_notifier": "send_notify",                     # 通知：护士
+    "knowledge_qa": "kb_qa",                              # 制度问答：四类角色都可问
 }
 
 class AgentRunBody(BaseModel):                            # 智能体任务体
     """智能体任务体：query 为自然语言任务；其余键随智能体而定（如 apt_id）。"""
-    query: str                                            # 任务描述
-    apt_id: Optional[str] = None                          # 关联预约号（可选）
+    query: str = Field(default="", max_length=1000)       # 任务描述：限长，防止超长文本拖垮模型与日志
+    apt_id: Optional[str] = Field(default=None, max_length=32)  # 关联预约号（可选）
     notify_type: Optional[str] = None                     # 通知类型（协同提醒用）
-    reason: Optional[str] = None                          # 升级原因（协同提醒用）
-    receiver: Optional[str] = None                        # 接手人（协同提醒用）
+    reason: Optional[str] = Field(default=None, max_length=500)  # 升级原因（协同提醒用）
+    receiver: Optional[str] = Field(default=None, max_length=64)  # 接手人（协同提醒用）
+
+_APT_ID_PATTERN = re.compile(r"APT-\d{3,6}")              # 预约号形态：APT- 加 3~6 位数字
 
 @router_agents.post("/{agent_name}/run")                  # 智能体执行接口
 def api_agent_run(agent_name: str, body: AgentRunBody, request: Request):  # 处理执行
-    """执行指定智能体任务，产出建议（含事实引用与资料版本）。
+    """执行指定智能体任务，产出建议（含事实引用、资料版本与模型调用证据）。
 
     入参：agent_name 智能体名；body 任务体。出参：统一结构，data 为建议结果。
-    失败行为：未知智能体 404（AGENT_NOT_FOUND）；未登录 401；越权 403。
+    失败行为：未知智能体 404；空任务/非法预约号 400；未登录 401；越权 403。
     """
     agents = get_agents()                                 # 装配智能体
     agent = agents.get(agent_name)                        # 查实例
@@ -297,13 +300,22 @@ def api_agent_run(agent_name: str, body: AgentRunBody, request: Request):  # 处
     identity, err = _guard(request, action)               # 权限卡点
     if err:                                               # 未通过
         return err                                        # 返回
-    task = {"query": body.query, "apt_id": body.apt_id,   # 组装任务
+    # 入口校验：空任务与脏预约号在进智能体前就拦住，给明确提示，不让它变成 500
+    query = (body.query or "").strip()                    # 去空白
+    if not query:                                         # 空任务
+        return err_response("VALIDATION_ERROR", "任务描述不能为空，请填写要处理的内容", 400)  # 400 友好提示
+    apt_id = (body.apt_id or "").strip()                  # 去空白
+    if apt_id and not _APT_ID_PATTERN.fullmatch(apt_id):  # 预约号格式非法
+        return err_response("VALIDATION_ERROR", "预约号格式应为 APT-001 这类编号，请检查后重试", 400)  # 400 友好提示
+    task = {"query": query, "apt_id": apt_id,             # 组装任务
             "notify_type": body.notify_type, "reason": body.reason, "receiver": body.receiver}  # 透传字段
     result = agent.run(task)                              # Hermes 循环执行
-    biz_id = body.apt_id or "-"                           # 业务编号
+    biz_id = apt_id or "-"                                # 业务编号
     audit(actor=identity["username"], role=identity["role"], action=f"AGENT_{agent_name}",  # 智能体动作留痕
           biz_id=biz_id, resource=agent_name, data_version=result.get("data_version"),  # 绑定版本
-          detail={"summary": result.get("summary"), "references": result.get("references", [])},  # 摘要与事实引用
+          detail={"summary": result.get("summary"), "references": result.get("references", []),  # 摘要与事实引用
+                  "mode": result.get("mode"),             # 推理模式：llm / rules 可追溯
+                  "llm": result.get("llm")},              # 模型调用证据：模型名与耗时
           decision="PENDING_HUMAN" if result.get("requires_human_confirm") else "AUTO_OK")  # 结论状态
     # 分诊推荐单独入暂存，等待人工确认——错误结果不能覆盖原记录
     if agent_name == "triage_advisor" and result.get("recommendation"):  # 有推荐才暂存

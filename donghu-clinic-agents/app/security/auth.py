@@ -156,10 +156,10 @@ def get_identity(request: Request) -> Optional[Dict[str, Any]]:  # 从请求提�
 
 # 角色 → 可访问动作白名单：权限矩阵集中在这一处，新增接口必须先在这里登记（RBAC 卡点）
 ROLE_ACTIONS: Dict[str, set] = {                         # 动作粒度的角色权限矩阵
-    "patient":   {"book_appointment", "view_own_appointment", "view_queue_position", "receive_notify"},  # 患者动作
-    "nurse":     {"view_queue", "verify_appointment", "view_recommend", "confirm_recommend", "send_notify", "view_queue_position", "feedback_anomaly"},  # 分诊/护士动作
-    "dept_staff":{"view_queue", "view_assigned_queue", "view_recommend", "feedback_anomaly", "view_forecast"},  # 科室医护动作
-    "admin":     {"manage_rules", "view_audit", "view_stats", "manage_users", "review_anomaly", "view_queue", "view_recommend", "view_forecast"},  # 管理员动作
+    "patient":   {"book_appointment", "view_own_appointment", "view_queue_position", "receive_notify", "kb_qa"},  # 患者动作
+    "nurse":     {"view_queue", "verify_appointment", "view_recommend", "confirm_recommend", "send_notify", "view_queue_position", "feedback_anomaly", "kb_qa"},  # 分诊/护士动作
+    "dept_staff":{"view_queue", "view_assigned_queue", "view_recommend", "feedback_anomaly", "view_forecast", "kb_qa"},  # 科室医护动作
+    "admin":     {"manage_rules", "view_audit", "view_stats", "manage_users", "review_anomaly", "view_queue", "view_recommend", "view_forecast", "kb_qa"},  # 管理员动作
 }
 
 def check_permission(role: str, action: str) -> bool:    # 权限判定

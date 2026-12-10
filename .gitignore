@@ -1,0 +1,15 @@
+# Python 运行时产物
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 运行期数据：模拟数据会在首次启动时按内置种子自动生成，审计日志属于本机留痕，都不入库
+donghu-clinic-agents/data/mock_appointments.json
+donghu-clinic-agents/data/mock_appointments.json.bak
+donghu-clinic-agents/data/mock_appointments.json.tmp
+donghu-clinic-agents/data/audit/
+
+# 本地临时文件
+*.log
+.DS_Store

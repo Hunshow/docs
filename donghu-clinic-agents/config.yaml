@@ -22,9 +22,15 @@ security:                             # 安全配置段（演示用途的密钥�
 
 ollama:                               # Ollama 本地大模型配置段：模型全程本地推理，不出公网
   base_url: "http://127.0.0.1:11434"  # Ollama 服务地址：本地部署，禁止指向云端地址
-  chat_model: "qwen2.5:3b"            # 对话/推理模型：按本机资源选择，可替换为其他本地模型
-  embed_model: "nomic-embed-text"     # 向量化模型：用于 RAG 语义检索
-  timeout_seconds: 10                 # 调用超时：超时即降级为规则推理，不阻塞业务
+  chat_model: "qwen3.5:4b"            # 对话/推理模型：与机器上实际安装的模型保持一致
+  # 说明：若这里写的模型未安装，引擎会自动改用同族/首个可用对话模型，并在 /api/health 与界面告警，
+  #      不会静默降级为规则推理（2026-12-10 修复：原配置 qwen2.5:3b 与实际安装不一致导致全程假调用）
+  embed_model: "nomic-embed-text"     # 向量化模型：当前检索用 BM25，不依赖该模型；留作后续升级
+  timeout_seconds: 60                 # 调用超时：思考型模型首轮可能偏慢，60 秒留足余量
+  think: false                        # 关闭思考链：qwen3.x 默认思考会把 token 全花在推理上，正文为空且耗时数十秒
+  num_predict: 256                    # 单次生成长度上限：业务说明只要一两句，限制长度换响应速度
+  temperature: 0.2                    # 低温度：业务建议要稳定可复现
+  keep_alive: "30m"                   # 模型常驻内存，减少冷启动（首次加载仍会慢几秒）
   fallback_to_rules: true             # 降级开关：模型不可用时启用确定性规则兜底（保证系统可用性）
 
 rag:                                  # RAG 知识库配置段
@@ -44,6 +50,8 @@ hermes:                               # Hermes 智能体框架配置段
       role: "advisor"
     - name: "collab_notifier"         # 协同提醒智能体：向医护/患者发送提醒与升级
       role: "notifier"
+    - name: "knowledge_qa"            # 制度问答智能体：只答流程口径，资料不足就明确说不知道
+      role: "assistant"
 
 demo_users:                           # 演示账号段：仅试点联调用，生产环境必须接入统一身份认证
   - username: "patient01"             # 患者：可预约、查看进度、接收提醒

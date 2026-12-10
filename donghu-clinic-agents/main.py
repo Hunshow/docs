@@ -11,6 +11,7 @@ from app.security.audit import audit                      # 审计留痕
 from app.api.routes import (router_auth, router_patient, router_staff,  # 业务路由
                             router_agents, router_admin)  # 业务路由（续）
 from app.rag.kb import get_kb                             # 知识库（启动时预热索引）
+from app.hermes.engine import llm_status                  # 本地模型状态（健康检查暴露可用性）
 
 
 def create_app() -> FastAPI:                              # 应用工厂
@@ -46,17 +47,31 @@ def create_app() -> FastAPI:                              # 应用工厂
         code = "NOT_FOUND" if exc.status_code == 404 else "HTTP_ERROR"  # 错误码映射
         return err_response(code, str(exc.detail), exc.status_code)  # 统一结构返回
 
+    @app.exception_handler(Exception)                     # 兜底异常：任何未捕获异常都收敛为统一结构
+    async def on_unhandled(request: Request, exc: Exception):  # 处理兜底异常
+        """把未捕获异常收敛为统一 500 响应并留痕。
+
+        入参：request 请求；exc 异常。出参：统一错误 JSONResponse（500）。
+        失败行为：不回传堆栈——避免内部实现与路径泄露。
+        """
+        audit(actor="system", role="middleware", action="ERROR",  # 异常也要留痕
+              resource=f"{request.method} {request.url.path}",   # 方法+路径
+              detail={"error": type(exc).__name__},             # 只记异常类型，不记堆栈与入参
+              decision="HTTP_500")                              # 结论
+        return err_response("INTERNAL_ERROR", "服务内部异常，已记录；请稍后重试或转人工", 500)  # 友好提示
+
     @app.get("/api/health", tags=["system"])              # 健康检查接口
     def health():                                         # 处理健康检查
-        """健康检查：返回服务与知识库状态。
+        """健康检查：返回服务、知识库与本地模型状态。
 
-        入参：无。出参：统一结构，data 含状态与分块数。
-        失败行为：无。
+        入参：无。出参：统一结构，data 含状态、分块数、模型是否可用。
+        失败行为：无（模型不可用只影响 llm.available，不影响接口本身）。
         """
         kb = get_kb()                                     # 取知识库（惰性构建）
         return ok_response({"status": "UP",               # 服务状态
                             "kb_chunks": len(kb.chunks),  # 知识分块数
-                            "graph_triples": len(kb.graph.triples)})  # 图谱三元组数
+                            "graph_triples": len(kb.graph.triples),  # 图谱三元组数
+                            "llm": llm_status(force=True)})  # 模型可用性：测试"真实调用"时先看这里
 
     # ---------------- MVP 演示界面 ----------------
     web_dir = Path(__file__).resolve().parent / "web"      # 前端静态目录（与 main.py 同级）

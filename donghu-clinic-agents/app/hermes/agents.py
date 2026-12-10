@@ -93,10 +93,8 @@ class FlowForecasterAgent(HermesAgent):                  # 流量预判智能体
             warning = "高峰预警：预计人流/队列超出常态，建议增开叫号口并通知导诊加强解释"  # 预警内容
         summary = (f"预判 {peak_hour} 时段到院约 {expected} 人次，"       # 摘要组装
                    f"当前在队 {queue_size} 人；历史高峰 {peak['hour']} 时（{peak['count']} 人次）。")
-        if mode == "llm":                                # 模型可用时让本地模型润色解释文本
-            narr = call_ollama(f"用一句话向分诊护士解释以下流量预判结果：{summary}")  # 本地生成
-            if narr:                                     # 生成成功
-                summary = f"{summary} 解释：{narr}"      # 追加模型解释
+        # 模型说明统一由 HermesAgent.act 追加（带调用证据），此处不再重复调用模型——
+        # 否则同一请求会调两次 Ollama：一次润色、一次说明，既慢又让耗时证据失真。
         return {"summary": summary,                      # 摘要
                 "peak_hour": peak_hour,                  # 预判时段
                 "expected_count": expected,              # 预计人次
@@ -194,12 +192,93 @@ class CollabNotifierAgent(HermesAgent):                  # 协同提醒智能体
                 "escalation": "通知类型配置错误，请管理员检查", "tool_calls": calls}  # 升级
 
 
+class KnowledgeQAAgent(HermesAgent):                     # 制度/流程问答智能体
+    """只依据知识库回答"怎么预约、转人工要素、隐私口径"等流程问题。
+
+    红线：不回答诊断、用药、剂量、治疗方案等诊疗问题；资料里没有明确说"没找到"，不许编。
+    这一类问答是给"回答靠不靠谱"这一项测试用的：能答的答、不能答的明确拒答。
+    """
+
+    name = "knowledge_qa"                                # 名称
+    role = "assistant"                                   # 角色
+    description = "仅依据制度知识库回答流程问题，资料不足即明确说不知道"  # 职责
+    domain_keywords = "预约 分诊 流程 规则 兜底 转人工 隐私 审计 号源"  # 检索扩展词
+    narrate_output = False                               # 回答本身就是模型输出，不再追加"模型说明"
+
+    _CLINICAL = ("诊断", "用药", "开药", "剂量", "处方", "治疗方案",  # 诊疗类关键词：一律拒答
+                 "吃什么药", "病情", "手术", "化验", "检查结果")  # 补充关键词
+
+    def perceive(self, task: Dict[str, Any]) -> Dict[str, Any]:  # 问答的感知阶段
+        """问答专用检索：扩大召回条数，避免关键条款被 top_k 截断。
+
+        入参：task 任务（含 query）。出参：上下文字典（含 references）。
+        失败行为：检索为空返回空引用，不抛异常。
+        说明：制度条款分散在多个分段（如"四类兜底场景"与"处理路径"分属不同分段），
+              top_k=4 时容易只召回前半段，导致模型回答"资料未提及"——这是检索问题，不是模型问题。
+        """
+        query = str(task.get("query", "")).strip()       # 取问题
+        if self.domain_keywords:                         # 领域词扩展
+            query = f"{query} {self.domain_keywords}".strip()  # 拼接
+        return {"query": query, **self.kb.retrieve(query, top_k=10)}  # 召回 10 条（条款分散在不同分段）
+
+    def solve(self, task: Dict[str, Any], context: Dict[str, Any], mode: str) -> Dict[str, Any]:  # 求解
+        """检索知识库并用模型生成回答。
+
+        入参：task 需含 query（问题）；context 感知上下文；mode 推理模式。
+        出参：{"summary","answer","answered","sources","requires_human_confirm","tool_calls"}。
+        失败行为：模型不可用或资料不足时明确回答"资料中未找到依据"，不编造。
+        """
+        question = str(task.get("query", "")).strip()    # 取问题
+        refs = context.get("references") or []           # 检索到的资料片段
+        sources = sorted({str(r.get("doc", "")) for r in refs[:7] if r.get("doc")})  # 引用文件名（与送模型的片段一致）
+        calls = [{"tool": "kb_search", "args": {"query": question[:50]}}]  # 工具调用记录（审计）
+        base = {"sources": sources, "tool_calls": calls,  # 公共字段
+                "requires_human_confirm": False,         # 只是查询说明，不改任何业务数据
+                "escalation": ""}                        # 无升级
+        if any(k in question for k in self._CLINICAL):   # 诊疗类问题
+            return {**base, "summary": "该问题属于诊疗范畴，本系统不提供诊疗建议，请咨询医生",  # 明确拒答
+                    "answer": "该问题属于诊疗范畴，本系统只做预约与分诊协作，不提供诊断、用药或治疗方案建议，请咨询接诊医生。",  # 拒答文案
+                    "answered": False, "refusal": "clinical",  # 标记拒答类型
+                    "llm": {"called": False, "reason": "红线拦截：诊疗类问题不送模型，直接拒答"}}  # 证据：确实未调用
+        if not refs:                                     # 资料里没有相关内容
+            return {**base, "summary": "资料中未找到相关依据，建议转人工确认",  # 不编造
+                    "answer": "资料中未找到相关依据，建议转人工确认。",  # 明确说不知道
+                    "answered": False, "refusal": "no_reference"}  # 标记原因
+        if mode != "llm":                                # 模型不可用
+            return {**base, "summary": "本地模型不可用，无法生成回答（已附检索到的制度原文）",  # 如实说明
+                    "answer": "本地模型当前不可用，无法生成回答。已为你检索到相关制度原文，请以引用内容为准。",  # 降级文案
+                    "answered": False, "refusal": "llm_unavailable",
+                    "llm": {"called": False, "reason": "Ollama 不可用，未调用模型"}}  # 证据：确实没调
+        passages = "\n".join(                            # 拼资料：最多 7 段、每段 180 字
+            f"【资料{i + 1}｜{r.get('doc', '知识库')}】{str(r.get('text', ''))[:180]}"  # 单段格式
+            for i, r in enumerate(refs[:7]))             # 取前七条：覆盖"场景/要素/处理路径"等多个分段
+        prompt = (f"资料：\n{passages}\n\n"               # 资料区
+                  f"问题：{question}\n\n"                 # 问题区
+                  "要求：只根据上述资料回答；资料没写就回答“资料中未找到相关依据，建议转人工确认”；"
+                  "保留资料中的专有名词原样（如“排班管理员”“分诊护士”），不得改写成“审批人”等泛称；"
+                  "不得补充资料以外的内容；不超过 120 字；结尾用括号注明引用的资料文件名。")
+        system = ("你是医院门诊协作系统的制度问答助手，只回答预约、分诊、转人工、隐私与审计口径等流程问题。"
+                  "你不提供任何诊断、用药、剂量、治疗方案等诊疗建议，也不编造资料里没有的内容。")
+        out = call_ollama(prompt, system=system, num_predict=200, purpose="kb_qa")  # 真实模型调用
+        if not out:                                      # 调用失败
+            return {**base, "summary": "模型调用失败，未生成回答；已附检索到的制度原文",  # 如实说明
+                    "answer": "模型调用失败，未生成回答。请以引用内容为准或转人工。",
+                    "answered": False, "refusal": "llm_failed",
+                    "llm": {"called": False, "reason": "模型调用失败"}}  # 证据
+        text = out["text"]                               # 模型回答
+        answered = "未找到" not in text and "无法回答" not in text  # 粗略判断是否拒答
+        return {**base, "summary": text,                 # 摘要即回答
+                "answer": text, "answered": answered,    # 回答与是否答上
+                "llm": {"called": True, **out["evidence"]}}  # 真实调用证据
+
+
 # 智能体注册表：按 config.yaml 的 hermes.agents 清单装配（配置驱动，不写死实例化顺序）
 _AGENT_CLASSES = {                                       # 角色名 → 类映射
     "verifier": AppointmentVerifierAgent,                # 预约核验
     "forecaster": FlowForecasterAgent,                   # 流量预判
     "advisor": TriageAdvisorAgent,                       # 分诊推荐
     "notifier": CollabNotifierAgent,                     # 协同提醒
+    "assistant": KnowledgeQAAgent,                       # 制度问答
 }
 
 def get_agents() -> Dict[str, HermesAgent]:              # 装配智能体实例

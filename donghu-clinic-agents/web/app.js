@@ -18,22 +18,26 @@ const TABS = {
   patient: [
     { id: "patient-book", label: "预约挂号" },
     { id: "queue-check", label: "候诊进度" },
+    { id: "qa", label: "制度问答" },
   ],
   nurse: [
     { id: "verify", label: "核验与分诊推荐" },
     { id: "queue", label: "叫号队列" },
     { id: "notify", label: "协同提醒" },
     { id: "queue-check", label: "候诊进度" },
+    { id: "qa", label: "制度问答" },
   ],
   dept_staff: [
     { id: "queue", label: "我的队列" },
     { id: "forecast", label: "流量预判" },
     { id: "notify", label: "异常反馈" },
+    { id: "qa", label: "制度问答" },
   ],
   admin: [
     { id: "admin", label: "统计与审计" },
     { id: "queue", label: "队列总览" },
     { id: "forecast", label: "流量预判" },
+    { id: "qa", label: "制度问答" },
   ],
 };
 
@@ -102,6 +106,17 @@ function renderTable(tableId, cols, rows) {
 /** 结果块渲染：把键值结构输出为可读区块。入参容器 id、HTML 片段；出参无。 */
 function setResult(id, html) { document.getElementById(id).innerHTML = html; }
 
+/** 渲染模型调用证据徽标。入参 agent 返回的 data；出参 HTML 字符串。
+ *  为什么要把模型名和毫秒数显示出来：测试"智能体是不是真的"时，
+ *  这是现场截图能直接读到的一手证据，比事后翻日志更快。 */
+function llmBadge(d) {
+  const l = (d && d.llm) || {};                              // 取调用证据
+  if (l.called) {                                            // 真实调用了模型
+    return `<div class="kv"><span class="k">模型调用</span><span class="badge ok">${esc(l.model)} · ${esc(l.latency_ms)} ms · ${esc(l.at)}</span></div>`;
+  }
+  return `<div class="kv"><span class="k">模型调用</span><span class="badge warn">未调用：${esc(l.reason || "规则模式")}</span></div>`;  // 如实标注未调用
+}
+
 /** 渲染推荐/核验结果的通用卡片。入参 agent 返回的 data；出参 HTML 字符串。 */
 function agentCard(d) {
   if (!d) return "无返回数据";                                // 兜底
@@ -125,8 +140,9 @@ function agentCard(d) {
   }
   if (d.data_version)                                        // 资料版本
     h += `<div class="kv"><span class="k">资料版本</span><span>${esc2(d.data_version)}</span></div>`;
-  const mode = d.mode || d.reasoning_mode || "-";            // 推理模式（llm / rules）
+  const mode = d.mode === "llm" ? "llm（本地模型）" : "rules（规则降级）";  // 推理模式
   h += `<div class="kv"><span class="k">推理模式</span><span class="badge info">${esc2(mode)}</span></div>`;
+  h += llmBadge(d);                                          // 模型调用证据
   return h;                                                  // 返回片段
 }
 
@@ -368,7 +384,38 @@ async function forecast() {
     `<div class="kv"><span class="k">预警</span><span>${d.warning ?
       '<span class="badge warn">' + esc(d.warning) + "</span>" :
       '<span class="badge ok">无异常</span>'}</span></div>` +
+    llmBadge(d) +                                                     // 模型调用证据
     `<div class="kv"><span class="k">资料版本</span><span>${esc(d.data_version)}</span></div>`);
+}
+
+/* ---------------- 制度问答 ---------------- */
+
+/** 提问制度/流程问题。入参无；出参无。
+ *  回答只来自知识库；资料不足会明确说没找到；诊疗类问题由后端红线直接拒答。 */
+async function ask() {
+  const q = document.getElementById("qa-q").value.trim();              // 问题
+  const out = document.getElementById("qa-out");                       // 结果容器
+  if (!q) { toast("请先输入问题"); return; }                            // 空问题拦截
+  out.innerHTML = '<span class="hint">正在检索知识库并调用本地模型…</span>';  // 加载态
+  const j = await api("/agents/knowledge_qa/run", "POST", { query: q });  // 调问答智能体
+  if (!j.ok) {                                                         // 失败
+    out.innerHTML = `<div class="msg err">${esc((j.error && j.error.msg) || "请求失败")}</div>`;  // 错误提示
+    return;                                                            // 结束
+  }
+  const d = j.data;                                                    // 结果
+  let h = `<div class="kv"><span class="k">回答</span><span>${esc(d.answer || d.summary)}</span></div>`;  // 回答
+  const state = d.answered ? '<span class="badge ok">已依据资料回答</span>'
+                           : '<span class="badge warn">未作答 / 明确拒答</span>';  // 作答状态
+  h += `<div class="kv"><span class="k">作答状态</span><span>${state}</span></div>`;  // 状态
+  if (d.refusal) {                                                     // 拒答原因
+    const why = { clinical: "涉及诊疗，红线拒答", no_reference: "资料中无相关依据",
+                  llm_unavailable: "本地模型不可用", llm_failed: "模型调用失败" }[d.refusal] || d.refusal;
+    h += `<div class="kv"><span class="k">处理方式</span><span class="badge info">${esc(why)}</span></div>`;
+  }
+  if (Array.isArray(d.sources) && d.sources.length)                    // 引用的资料文件
+    h += `<div class="kv"><span class="k">引用资料</span><span>${esc(d.sources.join("、"))}</span></div>`;
+  h += llmBadge(d);                                                    // 模型调用证据
+  out.innerHTML = h;                                                   // 渲染
 }
 
 /* ---------------- 管理员：统计 / 审计 ---------------- */
@@ -434,6 +481,10 @@ function boot() {
   document.getElementById("btn-reject").onclick = () => confirmRec(false);   // 驳回
   document.getElementById("btn-notify").onclick = notify;              // 生成通知
   document.getElementById("btn-forecast").onclick = forecast;          // 流量预判
+  document.getElementById("btn-qa").onclick = ask;                     // 制度问答
+  document.getElementById("qa-q").addEventListener("keydown", e => {   // 回车即提问
+    if (e.key === "Enter") ask();                                      // 键盘快捷
+  });
   document.getElementById("btn-stats").onclick = loadStats;            // 刷新统计
   document.getElementById("btn-audit").onclick = loadAudit;            // 调阅审计
 

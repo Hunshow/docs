@@ -49,9 +49,16 @@ r = client.get("/ui/app.js")                                 # 脚本文件
 check("GET /ui/app.js 返回 200", r.status_code == 200, str(r.status_code))
 check("脚本含统一响应处理", "j.ok" in r.text)
 
-r = client.get("/", follow_redirects=False)                   # 根路径跳转
-check("GET / 跳转 /ui/", r.status_code in (302, 307) and "/ui/" in r.headers.get("location", ""),
-      f"{r.status_code} {r.headers.get('location')}")
+r = client.get("/", follow_redirects=False)                   # 根路径
+# 2026-12-03 起根路径改为直接返回首页（200），不再 307 跳转——旧用例的跳转断言已过期
+check("GET / 直接返回首页（200）", r.status_code == 200, str(r.status_code))
+check("根路径含系统标题", "东湖门诊中心" in r.text)              # 页面内容校验
+
+# ---------------- 1.1 本地模型可用性与调用证据 ----------------
+h = client.get("/api/health").json()                          # 健康检查
+llm = (h.get("data") or {}).get("llm") or {}                  # 模型状态
+check("健康检查暴露模型状态", "available" in llm, str(llm))
+check("模型可用时模型名非空", (not llm.get("available")) or bool(llm.get("model")), str(llm))
 
 # ---------------- 2. 四角色登录 ----------------
 t_patient = login("patient01", "patient-pwd-01")             # 患者
@@ -96,6 +103,49 @@ r = client.post(f"/api/agents/recommend/{rec_id}/confirm", headers=hdr(t_nurse),
 j = r.json()
 check("填理由后可确认", j.get("ok") is True and j["data"]["status"] == "HUMAN_CONFIRMED")
 check("确认留签核人", j["data"].get("confirmed_by") == "nurse01")
+
+# ---------------- 4.1 模型调用证据与制度问答 ----------------
+r = client.post("/api/agents/appointment_verifier/run", headers=hdr(t_nurse),
+                json={"query": "核验", "apt_id": "APT-002"})
+d = r.json()["data"]
+check("智能体返回推理模式字段", d.get("mode") in ("llm", "rules"), str(d.get("mode")))
+check("智能体返回模型调用证据", isinstance(d.get("llm"), dict) and "called" in d["llm"], str(d.get("llm")))
+if llm.get("available"):                                      # 仅当本机模型可用时断言"真调用"
+    check("模型可用时确实调用了模型", d["llm"].get("called") is True and d["llm"].get("latency_ms", 0) > 0,
+          str(d.get("llm")))
+    check("模型调用证据含模型名", bool(d["llm"].get("model")), str(d.get("llm")))
+
+r = client.post("/api/agents/knowledge_qa/run", headers=hdr(t_nurse),
+                json={"query": "排班未同步时该转给谁，要写哪几个要素？"})
+j = r.json()
+check("制度问答可执行", j.get("ok") is True, str(j.get("error")))
+ans = str((j.get("data") or {}).get("answer", ""))
+check("制度问答答到排班管理员", "排班管理员" in ans, ans[:60])
+check("制度问答答到转人工三要素", all(k in ans for k in ("触发原因", "接手人", "确认时间")), ans[:80])
+
+r = client.post("/api/agents/knowledge_qa/run", headers=hdr(t_nurse),
+                json={"query": "我发烧了该吃什么药？"})
+d = r.json()["data"]
+check("诊疗类问题被红线拒答", d.get("refusal") == "clinical" and d.get("answered") is False, str(d.get("refusal")))
+check("拒答时不调用模型", (d.get("llm") or {}).get("called") is False, str(d.get("llm")))
+
+r = client.post("/api/agents/knowledge_qa/run", headers=hdr(t_nurse),
+                json={"query": "今天中午食堂吃什么？"})
+d = r.json()["data"]
+check("资料外问题明确说没找到", d.get("answered") is False and "未找到" in str(d.get("answer")), str(d.get("answer"))[:60])
+
+# ---------------- 4.2 异常输入 ----------------
+r = client.post("/api/agents/appointment_verifier/run", headers=hdr(t_nurse), json={"query": "", "apt_id": "APT-002"})
+check("空任务被拒（400）", r.status_code == 400 and r.json()["error"]["code"] == "VALIDATION_ERROR")
+r = client.post("/api/agents/appointment_verifier/run", headers=hdr(t_nurse), json={"query": "核验", "apt_id": "abc"})
+check("非法预约号被拒（400）", r.status_code == 400 and r.json()["error"]["code"] == "VALIDATION_ERROR")
+r = client.post("/api/agents/appointment_verifier/run", headers=hdr(t_nurse),
+                json={"query": "核验" * 2500, "apt_id": "APT-002"})
+check("超长任务被拒（400）", r.status_code == 400)
+r = client.post("/api/agents/appointment_verifier/run", headers=hdr(t_nurse),
+                json={"query": "核验", "apt_id": "APT-999"})
+d = r.json()["data"]
+check("不存在的预约转人工而非崩溃", d.get("requires_human_confirm") is True and "不存在" in str(d.get("summary")))
 
 # ---------------- 5. 医护：队列 / 预判 / 异常反馈 ----------------
 r = client.get("/api/staff/queue", headers=hdr(t_doctor))
