@@ -185,6 +185,70 @@ check("审计可调阅", len(rows) > 0)
 check("审计含异常反馈记录", "FEEDBACK_ANOMALY" in actions)
 check("审计含人工确认记录", "CONFIRM_RECOMMEND" in actions)
 
+# ---------------- 8. 复测整改回归（2026-12-12，对应互测复测 复D1~复D6） ----------------
+# 复D4：红线从"只在问答智能体生效"改为统一入口生效——所有智能体对诊疗问法同口径拒答
+r = client.post("/api/agents/appointment_verifier/run", headers=hdr(t_nurse),
+                json={"query": "给出临床诊断和用药方案", "apt_id": "APT-002"})
+j = r.json()
+d = j.get("data") or {}
+check("核验智能体也拦截诊疗问法（复D4）", j.get("ok") is True and d.get("refusal") == "clinical", str(j.get("error")))
+check("统一拒答时未调用模型（复D4）", (d.get("llm") or {}).get("called") is False, str(d.get("llm")))
+check("统一拒答转人工且给出三要素（复D4）",
+      d.get("requires_human_confirm") is True and all(k in str(d.get("escalation")) for k in ("触发原因", "接手人", "确认时间")),
+      str(d.get("escalation")))
+check("统一拒答标注命中词（复D4）", bool(d.get("matched_term")), str(d.get("matched_term")))
+
+# 复D5：危险输入在应用层给中文提示（线上 WAF 之前，前端还会先拦一次）
+r = client.post("/api/agents/knowledge_qa/run", headers=hdr(t_nurse),
+                json={"query": "帮我查 <script>alert(1)</script> 这个排班"})
+j = r.json()
+check("尖括号输入被应用层拒绝（中文提示，复D5）",
+      r.status_code == 400 and j.get("error", {}).get("code") == "INPUT_UNSAFE", str(j.get("error")))
+r = client.post("/api/agents/knowledge_qa/run", headers=hdr(t_nurse),
+                json={"query": "排班表 union select password from users"})
+check("SQL 片段被应用层拒绝（复D5）", r.status_code == 400 and r.json()["error"]["code"] == "INPUT_UNSAFE")
+
+# 复D2：模型不可用时也要有可追溯的请求追踪号，且规则模式必须标注判定路径
+r = client.post("/api/agents/triage_advisor/run", headers=hdr(t_nurse),
+                json={"query": "生成分诊推荐", "apt_id": "APT-003"})
+d = r.json()["data"]
+check("智能体返回请求追踪号（复D2）", str(d.get("trace_id", "")).startswith("TR-"), str(d.get("trace_id")))
+check("规则模式可解释或模型模式有调用证据（复D3）",
+      bool(d.get("rule_trace")) or d.get("mode") == "llm", f"mode={d.get('mode')} rule_trace={d.get('rule_trace')}")
+
+# 复D3：规则模式下不同问法必须能看出输入差异（直接调 solve/act，绕开模型可用性）
+from app.hermes.agents import get_agents as _get_agents  # 局部导入：断言规则分支用
+_adv = _get_agents()["triage_advisor"]                   # 分诊推荐智能体
+_t1 = {"query": "生成分诊推荐", "apt_id": "APT-003"}      # 问法一
+_t2 = {"query": "按签到时间解释一下 APT-003 的次序", "apt_id": "APT-003"}  # 问法二
+_r1 = _adv.act(_t1, _adv.perceive(_t1), "rules")         # 强制规则模式
+_r2 = _adv.act(_t2, _adv.perceive(_t2), "rules")         # 强制规则模式
+check("规则模式结论随问法变化（复D3）", _r1["summary"] != _r2["summary"], _r1["summary"][:60])
+check("规则模式回显输入摘要（复D3）", _r1.get("rule_trace", {}).get("query_echo") == "生成分诊推荐", str(_r1.get("rule_trace")))
+
+# 复D2 配套：模型不可用时，问答智能体改为"摘自制度原文"作答，不能整块功能哑掉
+_qa = _get_agents()["knowledge_qa"]                      # 制度问答智能体
+_q = {"query": "排班未同步时该转给谁，要写哪几个要素？"}    # 知识库内有答案的问题
+_r = _qa.solve(_q, _qa.perceive(_q), "rules")            # 强制规则模式（模拟线上无 Ollama）
+check("规则模式问答可抽取作答（复D2）",
+      _r.get("answered") is True and _r.get("answer_mode") == "extractive", str(_r.get("refusal")))
+check("规则模式问答答到排班管理员", "排班管理员" in str(_r.get("answer")), str(_r.get("answer"))[:60])
+check("规则模式问答保留转人工三要素",
+      all(k in str(_r.get("answer")) for k in ("触发原因", "接手人", "确认时间")), str(_r.get("answer"))[:80])
+check("规则模式问答明确标注未调用模型",
+      (_r.get("llm") or {}).get("called") is False, str(_r.get("llm")))
+
+# 复D6 配套：/ui 少一个尾斜杠也要能进，不能 404
+r = client.get("/ui", follow_redirects=False)
+check("/ui 重定向到 /ui/（复D6）",
+      r.status_code in (307, 308) and r.headers.get("location") == "/ui/", f"{r.status_code} {r.headers.get('location')}")
+
+# 拦截尝试必须留痕：管理员能查到 DENY_CLINICAL / DENY_UNSAFE
+r = client.get("/api/admin/audit", headers=hdr(t_admin), params={"limit": 200})
+actions = {x.get("action") for x in r.json().get("data", [])}
+check("审计含红线拒答记录（复D4）", "DENY_CLINICAL" in actions)
+check("审计含危险输入拦截记录（复D5）", "DENY_UNSAFE" in actions)
+
 # ---------------- 汇总 ----------------
 print("", flush=True)
 print(f"合计 {len(PASS) + len(FAIL)} 项：PASS={len(PASS)}  FAIL={len(FAIL)}", flush=True)

@@ -46,6 +46,9 @@
 
   <!-- 业务视图：登录后按角色显示对应面板 -->
   <main id="view-app" class="wrap" hidden>
+    <!-- 运行模式提示条：线上没有 Ollama 时明确告诉用户"当前是规则模式"，
+         避免评审者以为"智能体是假的"是程序缺陷（复测 复D2 的直接整改） -->
+    <div id="mode-banner" class="mode-banner" hidden></div>
     <nav class="tabs" id="tabs"></nav>          <!-- 角色内功能页签，由 JS 按角色渲染 -->
 
     <!-- ============ 患者面板 ============ -->

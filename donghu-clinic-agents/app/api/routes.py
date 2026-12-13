@@ -4,6 +4,7 @@ import base64                                             # 诊断用：解析�
 import json                                               # 诊断用：解析 JWT 载荷
 import re                                                 # 正则：诊断接口里对头部做脱敏形状化
 import threading                                          # 推荐确认状态的并发锁
+import uuid                                               # 请求追踪号（复D2：无模型时也要有可追溯 ID）
 from typing import Dict, Any, Optional                    # 类型标注
 from fastapi import APIRouter, Request, Body             # 路由、请求对象与原始请求体
 from pydantic import BaseModel, Field                     # 请求体模型与字段约束
@@ -15,6 +16,8 @@ from app.security.mask import mask_record, mask_list      # 脱敏出口
 from app.security.audit import audit, read_audit          # 审计留痕
 from app.services import store                            # 业务数据仓库
 from app.hermes.agents import get_agents                  # 智能体装配
+from app.security.guard import (detect_clinical, detect_unsafe,  # 统一红线与危险输入识别（复D4/复D5）
+                                clinical_refusal)         # 统一拒答结构
 
 router_auth = APIRouter(prefix="/api/auth", tags=["auth"])          # 认证路由
 router_patient = APIRouter(prefix="/api/patient", tags=["patient"]) # 患者路由
@@ -307,14 +310,37 @@ def api_agent_run(agent_name: str, body: AgentRunBody, request: Request):  # 处
     apt_id = (body.apt_id or "").strip()                  # 去空白
     if apt_id and not _APT_ID_PATTERN.fullmatch(apt_id):  # 预约号格式非法
         return err_response("VALIDATION_ERROR", "预约号格式应为 APT-001 这类编号，请检查后重试", 400)  # 400 友好提示
+    trace_id = "TR-" + uuid.uuid4().hex[:8].upper()       # 请求追踪号：模型可用与否都能追溯这一次调用
+    # 统一红线闸门之一（复D5）：含尖括号/SQL/脚本片段的输入在这里就返回中文提示。
+    # 线上网关前面还有一层 WAF，请求可能到不了这里——所以前端 app.js 也做了同一套识别，
+    # 让用户看到的是项目自己的中文说明，而不是网关的英文默认页。
+    unsafe_msg = detect_unsafe(query)                     # 危险片段识别
+    if unsafe_msg:                                        # 命中即拒
+        audit(actor=identity["username"], role=identity["role"], action="DENY_UNSAFE",  # 留痕：拦截尝试可追溯
+              biz_id=apt_id or "-", resource=agent_name, decision="REJECTED",  # 绑定业务上下文
+              detail={"trace_id": trace_id, "reason": unsafe_msg})  # 只记原因，不存原始危险输入
+        return err_response("INPUT_UNSAFE", unsafe_msg, 400)  # 400 中文友好提示
+    # 统一红线闸门之二（复D4）：诊疗类问题对所有智能体同一口径拒答，不再只在 knowledge_qa 生效。
+    # 放在鉴权之后、智能体执行之前：既不浪费模型调用，也保证越权请求先被权限卡点拦掉。
+    matched = detect_clinical(query)                      # 诊疗词识别
+    if matched:                                           # 命中红线
+        data = clinical_refusal(agent_name, matched, store.get_data_version(), trace_id)  # 统一拒答结构
+        audit(actor=identity["username"], role=identity["role"], action="DENY_CLINICAL",  # 留痕：拒答可追溯
+              biz_id=apt_id or "-", resource=agent_name, data_version=data["data_version"],  # 绑定版本
+              detail={"trace_id": trace_id, "matched_term": matched,  # 命中词
+                      "agent": agent_name}, decision="REFUSED")  # 结论：红线拒答
+        return ok_response(data)                          # 200 + 明确拒答：业务语义是"已处理"，不是服务器错误
     task = {"query": query, "apt_id": apt_id,             # 组装任务
             "notify_type": body.notify_type, "reason": body.reason, "receiver": body.receiver}  # 透传字段
     result = agent.run(task)                              # Hermes 循环执行
+    result["trace_id"] = trace_id                         # 追踪号进返回体：截图取证时可与审计对上
     biz_id = apt_id or "-"                                # 业务编号
     audit(actor=identity["username"], role=identity["role"], action=f"AGENT_{agent_name}",  # 智能体动作留痕
           biz_id=biz_id, resource=agent_name, data_version=result.get("data_version"),  # 绑定版本
           detail={"summary": result.get("summary"), "references": result.get("references", []),  # 摘要与事实引用
                   "mode": result.get("mode"),             # 推理模式：llm / rules 可追溯
+                  "trace_id": trace_id,                   # 追踪号：与返回体一致
+                  "rule_trace": result.get("rule_trace"),  # 规则模式下的判定路径（复D3）
                   "llm": result.get("llm")},              # 模型调用证据：模型名与耗时
           decision="PENDING_HUMAN" if result.get("requires_human_confirm") else "AUTO_OK")  # 结论状态
     # 分诊推荐单独入暂存，等待人工确认——错误结果不能覆盖原记录

@@ -2,6 +2,7 @@
 """服务入口：创建 FastAPI 应用、挂载路由、注册审计中间件，本地启动。"""  # 模块职责说明
 from fastapi import FastAPI, Request                      # 应用与请求对象
 from fastapi.staticfiles import StaticFiles               # 静态资源挂载（前端页面本地加载）
+from fastapi.responses import RedirectResponse            # /ui 兼容重定向
 from pathlib import Path                                  # 定位 web 目录
 from fastapi.exceptions import RequestValidationError     # 参数校验异常（422 的来源）
 from starlette.exceptions import HTTPException as StarletteHTTPException  # HTTP 异常（404 等）
@@ -34,8 +35,18 @@ def create_app() -> FastAPI:                              # 应用工厂
 
         入参：request 请求；exc 校验异常。出参：统一错误 JSONResponse（400）。
         失败行为：无。
+        说明：复测指出"超长文本只回一句通用的参数错误"，用户不知道该怎么办；
+              这里按错误类型给出可操作的中文提示，同时仍不回传内部字段明细。
         """
-        return err_response("VALIDATION_ERROR", "请求参数不完整或格式错误", 400)  # 统一错误码，不回传内部字段明细
+        msg = "请求参数不完整或格式错误"                    # 默认提示
+        for err in exc.errors():                          # 逐条看校验错误类型
+            etype = str(err.get("type", ""))              # 错误类型标识
+            if "too_long" in etype:                       # 超长：说清上限与做法
+                msg = "输入内容过长（任务描述上限 1000 字、理由上限 500 字），请精简后重试"
+                break                                     # 命中即用这条提示
+            if "missing" in etype:                        # 缺字段
+                msg = "缺少必填字段，请检查后重试"           # 明确缺字段
+        return err_response("VALIDATION_ERROR", msg, 400)  # 统一错误码
 
     @app.exception_handler(StarletteHTTPException)        # 统一 HTTP 异常处理（404 等）
     async def on_http_error(request: Request, exc: StarletteHTTPException):  # 处理 HTTP 异常
@@ -80,6 +91,14 @@ def create_app() -> FastAPI:                              # 应用工厂
         # 原因：分享链接的自动化核验抓取不会保留跳转所需的 cookie，
         # 307 -> /ui/ 会让它卡在 403；直接出页面即可一次请求拿到内容。
         # 保留 /ui 挂载以兼容已发出去的旧链接，两者指向同一份静态文件。
+        @app.get("/ui", include_in_schema=False)           # /ui 无尾斜杠：复测提到会 404，这里补一次显式重定向
+        def ui_redirect():                                 # 处理兼容路径
+            """把 /ui 重定向到 /ui/，避免旧链接少写一个斜杠就 404。
+
+            入参：无。出参：307 重定向响应。失败行为：无。
+            """
+            return RedirectResponse(url="/ui/", status_code=307)  # 307 保留方法与语义
+
         app.mount("/ui", StaticFiles(directory=str(web_dir), html=True), name="ui")  # 兼容旧地址 /ui/
         app.mount("/", StaticFiles(directory=str(web_dir), html=True), name="ui-root")  # 根路径直达首页
 

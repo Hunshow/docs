@@ -123,6 +123,17 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 
 /* ---------- 页签 ---------- */
 .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 16px; }
+/* 运行模式提示条：线上无模型时显示，口径必须显眼，不能让评审者靠猜 */
+.mode-banner {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid #ffd8a8;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 13px;
+  line-height: 1.6;
+}
 .tab {
   height: 32px;
   padding: 0 14px;

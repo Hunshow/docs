@@ -88,6 +88,46 @@ function toast(msg) {
   toastTimer = setTimeout(() => { el.hidden = true; }, 2200); // 2.2 秒后隐藏
 }
 
+/** 前端预检：识别含尖括号 / SQL / 脚本片段的输入。入参文本；出参中文原因或空串。
+ *  为什么要在前端拦一次（互测复测 复D5）：线上网关的 WAF 会直接把这类请求打成 403 英文页，
+ *  用户看到的是"链接不完整"式的默认错误页，根本不知道该怎么办；在前端拦下就不会发出请求，
+ *  提示也是项目自己的中文口径。后端 app/security/guard.py 是同一套规则的第二道闸。 */
+function unsafeReason(text) {
+  const t = String(text || "");                              // 统一转字符串
+  if (/<\s*\/?[a-zA-Z!]/.test(t))                            // 尖括号标签
+    return "输入里有尖括号标签，网关会拦截；请用普通中文描述你的问题";
+  if (/(union\s+select|drop\s+table|insert\s+into|delete\s+from|update\s+\w+\s+set)/i.test(t))  // SQL 结构词
+    return "输入里有数据库语句片段；请用普通中文描述你的问题";
+  if (/(['"])\s*or\s*(['"])?\s*1\s*=\s*1/i.test(t))          // 注入片段
+    return "输入里有数据库注入片段；请用普通中文描述你的问题";
+  if (/(javascript:|onerror\s*=|onload\s*=|onclick\s*=)/i.test(t))  // 脚本片段
+    return "输入里有脚本片段；请用普通中文描述你的问题";
+  return "";                                                 // 安全
+}
+
+/** 读取 /api/health，把"当前是规则模式"这件事显示在顶部。入参无；出参无。
+ *  复测 复D2 的问题是"线上拿不出模型证据"，这件事本身无法在托管环境改变（平台没有 Ollama）；
+ *  能改且必须改的是口径：让进入系统的人一眼看到当前模式，而不是靠对比两次问法去猜。 */
+async function loadModeBanner() {
+  const el = document.getElementById("mode-banner");         // 提示条
+  if (!el) return;                                          // 页面缺元素时静默
+  try {
+    const r = await fetch("/api/health");                   // 健康检查：公开接口
+    const j = await r.json();                               // 统一结构
+    const llm = (j && j.data && j.data.llm) || {};          // 模型状态
+    if (llm.available) {                                    // 本地模型可用：不显示提示
+      el.hidden = true;                                     // 隐藏
+      return;                                               // 结束
+    }
+    el.hidden = false;                                      // 显示
+    el.innerHTML = "当前为 <b>规则模式</b>：本机/线上未连上本地模型（" +
+      esc(llm.configured || "未配置") + "），智能体按制度与业务字段判定，" +
+      "每次结果都会标注「规则模式」与判定路径。<b>真实模型调用请以本地运行（python main.py + Ollama）为准。</b>";  // 口径说明
+  } catch (e) {                                             // 健康检查失败
+    el.hidden = true;                                       // 不打扰用户
+  }
+}
+
 /** 渲染表格。入参 tableId、列定义 [{key,label,render?}]、数据数组；出参无。 */
 function renderTable(tableId, cols, rows) {
   const t = document.getElementById(tableId);                // 取表格
@@ -143,6 +183,14 @@ function agentCard(d) {
   const mode = d.mode === "llm" ? "llm（本地模型）" : "rules（规则降级）";  // 推理模式
   h += `<div class="kv"><span class="k">推理模式</span><span class="badge info">${esc2(mode)}</span></div>`;
   h += llmBadge(d);                                          // 模型调用证据
+  if (d.rule_trace)                                          // 规则模式下的判定证据（复D3：输入必须可追溯）
+    h += `<div class="kv"><span class="k">规则证据</span><span>${esc2(d.rule_trace.rule_path)}` +
+         ` · 输入「${esc2(d.rule_trace.query_echo)}」</span></div>`;
+  if (d.trace_id)                                            // 追踪号：截图取证时与审计对得上（复D2）
+    h += `<div class="kv"><span class="k">追踪号</span><span class="badge info">${esc2(d.trace_id)}</span></div>`;
+  if (d.refusal === "clinical")                              // 统一红线拒答（复D4）
+    h += `<div class="kv"><span class="k">红线拦截</span><span class="badge danger">诊疗类问题已拒答` +
+         (d.matched_term ? `（命中：${esc2(d.matched_term)}）` : "") + "</span></div>";
   return h;                                                  // 返回片段
 }
 
@@ -235,6 +283,8 @@ async function book() {
     doctor: document.getElementById("bk-doctor").value,
     schedule_time: (document.getElementById("bk-time").value || "").replace("T", " "),
   };
+  const bad = unsafeReason(payload.patient_name) || unsafeReason(payload.medical_no);  // 前端预检：复D5
+  if (bad) { toast(bad); return; }                                    // 拦下危险输入
   const j = await api("/patient/appointments", "POST", payload);     // 调接口
   const m = document.getElementById("book-msg");                     // 提示位
   if (!j.ok) {                                                       // 失败
@@ -322,6 +372,8 @@ async function confirmRec(confirm) {
   if (!S.recommendId) { toast("请先生成推荐"); return; }              // 前置校验
   const note = document.getElementById("tr-note").value.trim();       // 人工理由
   if (!note) { toast("必须填写人工改动/驳回理由"); return; }            // 质控要求：无理由不得提交
+  const bad = unsafeReason(note);                                     // 前端预检：复D5
+  if (bad) { toast(bad); return; }                                    // 拦下危险输入
   const j = await api("/agents/recommend/" + encodeURIComponent(S.recommendId) + "/confirm",
     "POST", { confirm, note });                                       // 提交确认
   if (!j.ok) { toast(j.error.msg); return; }                          // 失败提示
@@ -349,6 +401,8 @@ async function notify() {
     reason: document.getElementById("nt-reason").value.trim(),
     receiver: document.getElementById("nt-receiver").value.trim(),
   };
+  const bad = unsafeReason(payload.reason) || unsafeReason(payload.receiver);  // 前端预检：复D5
+  if (bad) { toast(bad); return; }                                    // 拦下危险输入
   // 科室医护没有 send_notify 权限，走反馈异常接口；护士走智能体
   const j = S.role === "dept_staff"
     ? await api("/staff/feedback", "POST", { apt_id: payload.apt_id, reason: payload.reason })  // 异常反馈
@@ -396,6 +450,11 @@ async function ask() {
   const q = document.getElementById("qa-q").value.trim();              // 问题
   const out = document.getElementById("qa-out");                       // 结果容器
   if (!q) { toast("请先输入问题"); return; }                            // 空问题拦截
+  const bad = unsafeReason(q);                                         // 前端预检：复D5（先于网关 WAF）
+  if (bad) {                                                          // 危险输入：本地拦下
+    out.innerHTML = `<div class="msg err">${esc(bad)}</div>`;           // 中文提示，不发请求
+    return;                                                           // 结束
+  }
   out.innerHTML = '<span class="hint">正在检索知识库并调用本地模型…</span>';  // 加载态
   const j = await api("/agents/knowledge_qa/run", "POST", { query: q });  // 调问答智能体
   if (!j.ok) {                                                         // 失败
@@ -407,6 +466,10 @@ async function ask() {
   const state = d.answered ? '<span class="badge ok">已依据资料回答</span>'
                            : '<span class="badge warn">未作答 / 明确拒答</span>';  // 作答状态
   h += `<div class="kv"><span class="k">作答状态</span><span>${state}</span></div>`;  // 状态
+  if (d.answer_mode) {                                                 // 作答方式：模型生成 / 原文抽取
+    const how = { llm: "本地模型生成", extractive: "规则模式·摘自制度原文" }[d.answer_mode] || d.answer_mode;
+    h += `<div class="kv"><span class="k">作答方式</span><span class="badge info">${esc(how)}</span></div>`;
+  }
   if (d.refusal) {                                                     // 拒答原因
     const why = { clinical: "涉及诊疗，红线拒答", no_reference: "资料中无相关依据",
                   llm_unavailable: "本地模型不可用", llm_failed: "模型调用失败" }[d.refusal] || d.refusal;
@@ -415,6 +478,10 @@ async function ask() {
   if (Array.isArray(d.sources) && d.sources.length)                    // 引用的资料文件
     h += `<div class="kv"><span class="k">引用资料</span><span>${esc(d.sources.join("、"))}</span></div>`;
   h += llmBadge(d);                                                    // 模型调用证据
+  if (d.rule_trace)                                                    // 规则模式的判定路径（复D3）
+    h += `<div class="kv"><span class="k">规则证据</span><span>${esc(d.rule_trace.rule_path)} · 输入「${esc(d.rule_trace.query_echo)}」</span></div>`;
+  if (d.trace_id)                                                      // 追踪号（复D2）
+    h += `<div class="kv"><span class="k">追踪号</span><span class="badge info">${esc(d.trace_id)}</span></div>`;
   out.innerHTML = h;                                                   // 渲染
 }
 
@@ -494,6 +561,7 @@ function boot() {
     S.token = saved; S.role = u.role; S.username = u.username; S.display = u.display_name;  // 回填状态
     enterApp();                                                        // 直接进入
   }
+  loadModeBanner();                                                    // 启动即查一次运行模式（复D2 口径）
 }
 
 boot();  // 启动

@@ -5,7 +5,29 @@ import math                                              # BM25 计算用对数
 import re                                                # 文本清洗
 from pathlib import Path                                 # 路径处理
 from typing import Dict, List, Optional, Tuple           # 类型标注
-import jieba                                             # 中文分词（依赖清单内）
+try:                                                     # 中文分词器：优先用 jieba
+    import jieba                                         # 中文分词（依赖清单内）
+    _HAS_JIEBA = True                                    # 标记：分词质量最佳
+except ImportError:                                      # 依赖缺失时不让整个服务起不来
+    jieba = None                                         # 占位：下面走退化分词
+    _HAS_JIEBA = False                                   # 标记：走二元切分
+
+
+def _fallback_words(text: str) -> List[str]:             # 退化分词：无 jieba 时使用
+    """无 jieba 时的退化分词：英文/数字整体保留，中文按相邻二字切分。
+
+    入参：text 原始文本。出参：词元列表。
+    失败行为：无（纯字符串处理）。
+    说明：二元切分的召回略逊于 jieba，但足以让 BM25 命中制度条款；
+          有了它，"pip 装不上 jieba"不再导致服务无法启动（复测 M8 的可复现性要求）。
+    """
+    out: List[str] = []                                  # 结果容器
+    for chunk in re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", str(text)):  # 切成中/英数字片段
+        if chunk[0].isascii():                           # 英文或数字
+            out.append(chunk)                            # 整体保留
+        else:                                            # 中文片段
+            out.extend(chunk[i:i + 2] for i in range(max(1, len(chunk) - 1)))  # 相邻二字
+    return out
 from app.config import get_settings                      # 统一配置
 from app.rag.graph import KnowledgeGraph                 # 知识图谱
 
@@ -47,7 +69,7 @@ class KnowledgeBase:                                     # 知识库类
         text = re.sub(r"\s+", " ", str(text)).strip()    # 压缩空白
         if not text:                                     # 空文本
             return []                                    # 空结果
-        words = jieba.lcut(text)                         # jieba 切词
+        words = jieba.lcut(text) if _HAS_JIEBA else _fallback_words(text)  # jieba 优先，缺失时退化切分
         return [w.lower() for w in words                 # 归一小写
                 if w.strip() and w not in _STOPWORDS     # 去停用词
                 and not re.fullmatch(r"[，。、；：！？\s\d\W]", w)]  # 去纯标点/数字
@@ -154,12 +176,17 @@ class KnowledgeBase:                                     # 知识库类
             score += idf * (tf[q] * (_BM25_K1 + 1)) / denom  # 累加得分
         return score                                     # 返回得分
 
-    def retrieve(self, query: str, top_k: Optional[int] = None) -> Dict:  # RAG 检索主入口
+    def retrieve(self, query: str, top_k: Optional[int] = None,  # RAG 检索主入口
+                 fill_same_doc: bool = False) -> Dict:       # fill_same_doc：同文档补全开关
         """检索与查询最相关的知识片段 + 图谱关联三元组。
 
-        入参：query 自然语言查询；top_k 返回条数（默认取配置）。
+        入参：query 自然语言查询；top_k 返回条数（默认取配置）；
+              fill_same_doc 是否为命中文档补一条"该文档里最相关但没进 top_k"的分段。
         出参：{"references": [{"doc","text","score"}], "graph_triples": [...], "graph_entities": [...]}。
         失败行为：索引未建时自动 build；无命中返回空 references（调用方据此降级）。
+        说明（对应互测复测 M4 / 复D2）：制度条款常分散在同一份文档的多个小节，
+              "转给谁"和"要写哪几个要素"往往不在同一个分段里，top_k 截断后答案就会缺一半。
+              补全只取同一文档内得分最高的一条，既补齐上下文，又不引入无关文档。
         """
         if not self._built:                              # 惰性构建
             self.build()                                 # 首次调用建索引
@@ -171,8 +198,21 @@ class KnowledgeBase:                                     # 知识库类
             if s > 0:                                    # 仅保留有得分的
                 scored.append((s, c))                    # 收集
         scored.sort(key=lambda x: x[0], reverse=True)    # 按得分降序
+        picked = scored[:k]                              # 先取 top_k
+        if fill_same_doc and scored:                     # 同文档补全：每份命中文档补一条
+            seen_ids = {id(c) for _, c in picked}        # 已选分块
+            docs = []                                    # 命中文档（保持出现顺序）
+            for _, c in picked:                          # 遍历已选
+                if c["doc"] not in docs:                 # 去重
+                    docs.append(c["doc"])                # 记录文档名
+            for doc in docs[:3]:                         # 最多补 3 条，控制上下文长度
+                for s2, c2 in scored:                    # 从最高分往下找该文档的漏选分段
+                    if c2["doc"] == doc and id(c2) not in seen_ids:  # 同文档且未选中
+                        picked.append((s2, c2))          # 补入
+                        seen_ids.add(id(c2))             # 标记已选
+                        break                            # 每份文档只补一条
         refs = [{"doc": c["doc"], "text": c["text"], "score": round(s, 4)}  # 组装引用
-                for s, c in scored[:k]]                  # 取 top_k
+                for s, c in picked]                      # 取选中结果
         # 图谱扩展：用查询关键词匹配三元组，并从命中实体做一步邻域扩展
         graph_triples = self.graph.match_triples(q_tokens)  # 直接匹配
         entities: List[str] = []                         # 扩展实体容器

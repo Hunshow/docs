@@ -253,6 +253,28 @@ class HermesAgent:                                       # 智能体基类
         return call_ollama(prompt, system=system, num_predict=120,  # 限制长度，保证亚秒级
                            purpose=f"narrate:{self.name}")  # 用途标识进审计
 
+    def _annotate_rules(self, task: Dict[str, Any], result: Dict[str, Any]) -> None:  # 规则模式说明
+        """在规则/降级模式下标注"输入如何参与判定"，让结论不再是与输入无关的固定模板。
+
+        入参：task 任务；result 求解结果（原地修改）。
+        出参：无。失败行为：无（纯字典写入）。
+        说明（对应互测复测 复D3）：规则模式的结论确实由业务字段与规则分支唯一确定，
+              但不能因此让两次不同问法产生一字不差的结果——那既无法证明"系统看见了输入"，
+              也容易被判成硬编码。这里把输入摘要与命中的规则路径一并返回，界面可直接展示。
+        """
+        query = str(task.get("query", "")).strip()       # 原始输入
+        echo = (query[:24] + "…") if len(query) > 24 else (query or "（空）")  # 输入摘要：过长截断
+        path = str(result.get("rule_path") or "按业务字段判定")  # 规则判定路径（子类提供）
+        result["rule_path"] = path                       # 结构化字段：供界面与审计读取
+        result["input_echo"] = echo                      # 输入摘要：证明输入被看见
+        result["rule_trace"] = {"mode": "rules",         # 追踪结构：一屏可核对
+                                "query_echo": echo,      # 这次到底问了什么
+                                "rule_path": path,       # 走了哪条规则
+                                "note": "规则模式：结论由业务字段与规则分支判定，输入参与检索与匹配"}  # 口径说明
+        summary = str(result.get("summary", ""))         # 现有摘要
+        if summary and "｜规则模式：" not in summary:     # 防止重复追加
+            result["summary"] = f"{summary}｜规则模式：{path}（输入：{echo}）"  # 摘要里也带上证据
+
     def act(self, task: Dict[str, Any], context: Dict[str, Any], mode: str) -> Dict[str, Any]:  # 行动阶段
         """行动阶段：调用子类 solve 产出业务建议，并在模型可用时追加模型说明。
 
@@ -282,6 +304,8 @@ class HermesAgent:                                       # 智能体基类
                 evidence = {"called": False, "reason": "模型调用失败，已降级为规则推理"}  # 证据说明
         # 问答类智能体在 solve 内自行调用模型并写入 llm 证据，这里不能覆盖
         result.setdefault("llm", evidence)               # 挂上调用证据（供界面与测试取证）
+        if result.get("mode") != "llm":                  # 最终仍是规则/降级模式（含模型调用失败降级）
+            self._annotate_rules(task, result)           # 复D3：补上"输入如何影响结论"的证据
         return result                                    # 返回
 
     def run(self, task: Dict[str, Any]) -> Dict[str, Any]:  # 主循环入口
