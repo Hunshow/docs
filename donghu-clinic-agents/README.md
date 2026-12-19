@@ -169,6 +169,8 @@ ollama serve              # 通常安装后已在后台运行，可跳过
 | 科室医护 | doctor01 | 看队列、看流量预警、反馈分诊异常、制度问答 |
 | 管理员 | admin01 | 看统计、调阅审计、制度问答 |
 
+> **线上测试账号**：由项目维护者单独发放（外部评审/测试请通过 GitHub Issues 联系 `@Hunshow`）。仓库和 Issue 中不公开口令；旧 README 中列出的演示口令均已按安全整改轮换失效，不能用。
+
 **演示脚本（2026-12-10 按当前种子数据核对过编号）**
 
 1. **患者**：登录 → 填预约 → 提交，列表里手机号/病历号已打码 → 查 `APT-002` 候诊位次。
@@ -229,9 +231,10 @@ curl.exe -X POST http://127.0.0.1:8310/api/agents/appointment_verifier/run `
 
 ### 6.1 线上演示
 
-- **当前线上实例（2026-12-10 15:44 发布，已验证为新版）**：<https://clinic-triage-agent-v2-32190.app.workbuddy.host/?sharecode=FLYICY2G52>
+- **当前线上实例（2026-12-20 安全整改后部署，已验证为新版）**：<https://clinic-triage-agent-v2-32190.app.workbuddy.host/?sharecode=FLYICY2G52>
 - 12-03 旧实例（内容为旧版，仅存档）：<https://donghu-clinic-mvp.app.workbuddy.host/?sharecode=GK6P3MTSHK>
-- 新版线上实测（2026-12-10 15:47）：首页 200 且含"制度问答"面板；`/api/health` 返回 `llm` 字段；核验 `APT-002` 通过、`APT-004` 命中"排班未同步"转人工；分诊推荐无理由确认被 400 拒绝、填理由后 `HUMAN_CONFIRMED`；空输入返回 400。
+- 2026-12-20 线上验证：`/docs`、`/api/auth/whoami` 返回 404；旧演示口令登录返回 401；四个新测试账号可登录（口令不公开）；`/api/auth/me` 正常；登录响应不含 token。线上登录需测试账号，由维护者单独发放。
+- 2026-12-10 历史实测（旧构建）：首页 200 且含"制度问答"面板；`/api/health` 返回 `llm` 字段；核验 `APT-002` 通过、`APT-004` 命中"排班未同步"转人工；分诊推荐无理由确认被 400 拒绝、填理由后 `HUMAN_CONFIRMED`；空输入返回 400。
 - **分享码务必逐字核对**：2026-12-11 互测复测时，交上去的链接被写成 `sharecode=FLYICY2G52Z`（多了一个 `Z`），
   网关返回 403「链接不完整」。本 README、点名册与仓库根目录 README 统一用 `FLYICY2G52`，改链接时三处一起改。
 - 发布方式：在 WorkBuddy 里对该项目重新部署（平台注入 `PORT` 并做反向代理），没有额外的命令行脚本。
