@@ -6,7 +6,6 @@
 
 /* ---------------- 全局状态 ---------------- */
 const S = {
-  token: null,        // 登录令牌（仅存内存 + sessionStorage，关浏览器即失效）
   role: null,         // 角色：patient / nurse / dept_staff / admin
   username: null,     // 账号
   display: null,      // 展示名
@@ -49,21 +48,14 @@ const ROLE_CN = { patient: "患者", nurse: "分诊/护士", dept_staff: "科室
 /** 调用本机 API。入参 path 相对 /api 的路径、method、body；出参解析后的统一结构。
  *  失败行为：网络异常返回 {ok:false,error:{code:"NETWORK"}}；401 自动登出。 */
 async function api(path, method = "GET", body = null) {
-  const opt = { method, headers: {} };                       // 组装请求参数
-  if (S.token) {                                             // 已登录
-    // 关键：同时用自定义头传令牌，而不是只依赖 Authorization
-    // 部署到线上网关后实测：网关会把 Authorization 整个替换成它自己的 JWT，原始令牌直接丢失，
-    // 表现就是“登录成功、所有业务接口 401”；而自定义头 X-Auth-Token 会被原样透传。
-    // 两个头都带，本地直连与线上代理两种环境都能用，后端任一通道验签通过即可。
-    opt.headers["X-Auth-Token"] = S.token;                   // 代理环境下可用的通道
-    opt.headers["Authorization"] = "Bearer " + S.token;      // 标准通道（本地直连时使用）
-  }
+  // 会话令牌只在 HttpOnly Cookie 中；浏览器 JS 读取不到，也不写入 URL/本地存储。
+  const opt = { method, headers: {}, credentials: "same-origin" };  // 组装请求参数
   if (body !== null) {                                       // 有请求体
     opt.headers["Content-Type"] = "application/json";        // JSON 内容类型
     opt.body = JSON.stringify(body);                         // 序列化
   }
   try {
-    const r = await fetch("/api" + path, opt);               // 发起请求（同源，无跨域）
+    const r = await fetch("/api" + path, opt);               // 发起请求（同源，Cookie 自动携带）
     const j = await r.json();                                // 解析统一结构
     if (j && j.ok === false && j.error && j.error.code === "AUTH_REQUIRED") logout();  // 令牌失效则登出
     return j;                                                // 返回结构
@@ -191,6 +183,9 @@ function agentCard(d) {
   if (d.refusal === "clinical")                              // 统一红线拒答（复D4）
     h += `<div class="kv"><span class="k">红线拦截</span><span class="badge danger">诊疗类问题已拒答` +
          (d.matched_term ? `（命中：${esc2(d.matched_term)}）` : "") + "</span></div>";
+  if (d.refusal === "emergency")                             // 急症红旗：立即展示急诊指引徽标
+    h += `<div class="kv"><span class="k">急症提示</span><span class="badge danger">请立即前往急诊/拨打 120` +
+         (d.matched_term ? `（命中：${esc2(d.matched_term)}）` : "") + "</span></div>";
   return h;                                                  // 返回片段
 }
 
@@ -205,13 +200,10 @@ async function doLogin(username, password) {
     msg.textContent = j.error.msg || "登录失败";                      // 文案
     return;                                                          // 结束
   }
-  S.token = j.data.token;                                            // 存令牌
   S.role = j.data.role;                                              // 存角色
   S.username = j.data.username;                                      // 存账号
   S.display = j.data.display_name;                                   // 存展示名
-  sessionStorage.setItem("mvp_token", S.token);                      // 会话级持久化（刷新不丢）
-  sessionStorage.setItem("mvp_user", JSON.stringify(j.data));        // 存身份
-  enterApp();                                                        // 进入业务界面
+  enterApp();                                                        // 进入业务界面；令牌仅存在于 HttpOnly Cookie
 }
 
 /** 进入业务界面：渲染身份、页签、默认面板。入参无；出参无。 */
@@ -248,11 +240,13 @@ let loggingOut = false;                                     // 防重入标志�
 function logout() {
   if (!loggingOut) {                                        // 未在登出中
     loggingOut = true;                                      // 置位，阻断递归
-    // 通知后端删除 HttpOnly 令牌 Cookie：前端读不到也删不掉它，必须由服务端下发删除指令
-    api("/auth/logout", "POST").finally(() => { loggingOut = false; });  // 失败也不阻塞本地登出
+    // 通知后端吊销当前令牌并删除 HttpOnly Cookie；令牌对前端 JS 不可见。
+    fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" })
+      .catch(() => {}).finally(() => { loggingOut = false; });
   }
-  S.token = null; S.role = null; S.username = null; S.display = null; S.recommendId = null;
-  sessionStorage.clear();                                            // 清会话
+  S.role = null; S.username = null; S.display = null; S.recommendId = null;
+  sessionStorage.removeItem("mvp_token");                           // 清理旧版本遗留的令牌键
+  sessionStorage.removeItem("mvp_user");
   document.getElementById("view-app").hidden = true;                 // 隐藏业务
   document.getElementById("view-login").hidden = false;             // 显示登录
   document.getElementById("btn-logout").hidden = true;               // 隐藏退出
@@ -533,9 +527,6 @@ function boot() {
   document.getElementById("btn-login").onclick = () =>                 // 登录按钮
     doLogin(document.getElementById("login-user").value.trim(),
             document.getElementById("login-pass").value);              // 传表单值
-  document.querySelectorAll(".quick-btn").forEach(b => {               // 四个快捷登录
-    b.onclick = () => doLogin(b.dataset.u, b.dataset.p);               // 用预置口令
-  });
   document.getElementById("btn-logout").onclick = logout;              // 退出
 
   document.getElementById("btn-book").onclick = book;                  // 提交预约
@@ -555,11 +546,20 @@ function boot() {
   document.getElementById("btn-stats").onclick = loadStats;            // 刷新统计
   document.getElementById("btn-audit").onclick = loadAudit;            // 调阅审计
 
-  const saved = sessionStorage.getItem("mvp_token");                   // 尝试恢复会话
-  if (saved) {                                                         // 有历史令牌
-    const u = JSON.parse(sessionStorage.getItem("mvp_user") || "{}");   // 恢复身份
-    S.token = saved; S.role = u.role; S.username = u.username; S.display = u.display_name;  // 回填状态
-    enterApp();                                                        // 直接进入
+  restoreSession();                                                    // 用 HttpOnly Cookie 恢复会话
+}
+
+/** 刷新页面后通过 /api/auth/me 恢复会话；Cookie 由浏览器自动携带。 */
+async function restoreSession() {
+  try {
+    const r = await fetch("/api/auth/me", { method: "GET", credentials: "same-origin" });
+    const j = await r.json();
+    if (j && j.ok && j.data) {
+      S.role = j.data.role; S.username = j.data.username; S.display = j.data.display_name;
+      enterApp();
+    }
+  } catch (e) {
+    // 网络/会话失效时保持登录视图；不把异常内容展示给用户。
   }
   loadModeBanner();                                                    // 启动即查一次运行模式（复D2 口径）
 }

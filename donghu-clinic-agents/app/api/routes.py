@@ -10,14 +10,15 @@ from fastapi import APIRouter, Request, Body             # 路由、请求对象
 from pydantic import BaseModel, Field                     # 请求体模型与字段约束
 from app.response import ok_response, ok_json, err_response, err_body  # 统一响应（含带响应头版本）
 from app.security.auth import (login, require_identity, get_identity,  # 鉴权、权限卡点、诊断用身份解析
-                               extract_candidates, AUTH_COOKIE_NAME)  # 候选令牌抽取与 Cookie 名
+                               extract_candidates, AUTH_COOKIE_NAME,  # 候选令牌抽取与 Cookie 名
+                               revoke_request_tokens)                  # 退出时吊销令牌
 from app.config import get_settings                       # 统一配置：读令牌有效期，不硬编码
 from app.security.mask import mask_record, mask_list      # 脱敏出口
 from app.security.audit import audit, read_audit          # 审计留痕
 from app.services import store                            # 业务数据仓库
 from app.hermes.agents import get_agents                  # 智能体装配
-from app.security.guard import (detect_clinical, detect_unsafe,  # 统一红线与危险输入识别（复D4/复D5）
-                                clinical_refusal)         # 统一拒答结构
+from app.security.guard import (detect_clinical, detect_unsafe, detect_emergency,  # 统一红线、危险输入与急症识别
+                                clinical_refusal, emergency_refusal)  # 统一拒答/急症升级结构
 
 router_auth = APIRouter(prefix="/api/auth", tags=["auth"])          # 认证路由
 router_patient = APIRouter(prefix="/api/patient", tags=["patient"]) # 患者路由
@@ -52,43 +53,55 @@ class LoginBody(BaseModel):                               # 登录请求体
     username: str                                         # 用户名
     password: str                                         # 口令（仅传输，不落日志）
 
-@router_auth.post("/login")                               # 登录接口
-def api_login(body: LoginBody):                           # 处理登录
-    """用户登录：校验口令并签发令牌，同时下发同名 Cookie 作为备用通道。
+def _request_is_https(request: Request) -> bool:          # 判断当前请求是否为 HTTPS（含网关转发）
+    proto = (request.headers.get("x-forwarded-proto", "") or "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https"
 
-    入参：body{username,password}。出参：统一结构，data 含 token 与角色；响应头携带 HttpOnly Cookie。
-    失败行为：口令错误返回 AUTH_FAILED（不区分账号/口令错，防枚举）。
+@router_auth.post("/login")                               # 登录接口
+def api_login(body: LoginBody, request: Request):         # 处理登录
+    """用户登录：校验口令并签发令牌，仅通过 HttpOnly Cookie 下发。
+
+    入参：body{username,password}。出参：统一结构，data 只含身份信息（username/role/display_name），
+    不返回 token；令牌只在 Set-Cookie 中下发，前端 JS 无法读取。失败行为：口令错误返回 AUTH_FAILED。
     """
-    result = login(body.username, body.password)          # 调用鉴权模块
+    result = login(body.username, body.password)          # 调用鉴权模块（内部返回 token 供写 Cookie）
     if result is None:                                    # 失败
         return err_response("AUTH_FAILED", "用户名或口令错误", 401)  # 401
-    resp = ok_json(result)                                # 成功返回令牌（统一结构不变，仅换成可写响应头的对象）
-    # 关键逻辑：为什么除了返回 token 还要写 Cookie
-    # 部署在反向代理后面时，实测部分网关会剥离 Authorization 头，浏览器表现为“登录成功但所有业务接口 401”；
-    # Cookie 由浏览器同源自动携带、不经过前端 JS，是网关环境下最稳的通道。
-    # 这里设 HttpOnly 防 XSS 读取，SameSite=Lax 防 CSRF 跨站自动提交；
-    # secure 暂为 False 以便本地 http 调试，正式上线（已启用 HTTPS）必须改 True，且应由网关统一强制 HTTPS
+    identity = {k: v for k, v in result.items() if k != "token"}  # 响应体不得暴露令牌
+    resp = ok_json(identity)                              # 统一结构 + 可写响应头的对象
+    # Cookie 是唯一浏览器会话通道：HttpOnly 防 XSS 读取，SameSite=Lax 防跨站自动提交。
+    # HTTPS 请求（含 X-Forwarded-Proto=https 的网关）才加 Secure，兼容本地 http 演示。
     resp.set_cookie(key=AUTH_COOKIE_NAME,                 # Cookie 名与后端取用常量保持一致
-                    value=result["token"],                # 令牌本体（与响应体中的 token 完全相同）
-                    httponly=True,                        # 禁止 JS 读取：降低 XSS 窃取风险
-                    samesite="lax",                       # 同站请求才自动携带：降低 CSRF 风险
-                    secure=False,                         # 本地 http 调试需要；生产环境应置 True
+                    value=result["token"],                # 令牌只写 Cookie，不进入响应体
+                    httponly=True,                        # 禁止 JS 读取
+                    samesite="lax",                       # 同站请求才自动携带，降低 CSRF 风险
+                    secure=_request_is_https(request),    # HTTPS 下强制 Secure
                     max_age=int(get_settings().security.get("token_expire_minutes", 480)) * 60,  # 与令牌有效期对齐
                     path="/")                             # 全站生效
     return resp                                           # 返回统一结构 + Set-Cookie
 
+@router_auth.get("/me")                                   # 会话恢复接口
+def api_me(request: Request):                             # 返回当前 Cookie 对应身份
+    """读取当前登录身份，供前端刷新页面后恢复会话。
+
+    入参：请求（依赖 HttpOnly Cookie 或 API 客户端令牌）。出参：统一结构，data 含身份信息。
+    失败行为：无有效身份返回 401 AUTH_REQUIRED。
+    """
+    identity = get_identity(request)
+    if identity is None:
+        return err_response("AUTH_REQUIRED", "未登录或令牌无效", 401)
+    return ok_response(identity)
+
 @router_auth.post("/logout")                              # 退出登录接口
-def api_logout():                                         # 处理退出
-    """退出登录：清除令牌 Cookie。
+def api_logout(request: Request):                         # 处理退出
+    """退出登录：吊销当前令牌并清除 Cookie。
 
     入参：无。出参：统一结构，data 标记已退出。
-    失败行为：无（Cookie 不存在时删除操作同样安全，不会报错）。
+    失败行为：无（Cookie 或令牌不存在时同样安全返回）。
     """
-    # 关键逻辑：为什么退出必须由后端删 Cookie
-    # 令牌是无状态的 HMAC 签名串，服务端没有会话表可作废，唯一能“断掉”浏览器侧凭证的动作
-    # 就是让浏览器删掉携带它的 Cookie；否则用户点了退出，Cookie 仍在，无头请求依然能被识别为已登录
+    revoke_request_tokens(request)                        # 服务端吊销令牌，防止旧 Cookie 被重放
     resp = ok_json({"logged_out": True})                  # 统一结构
-    resp.delete_cookie(key=AUTH_COOKIE_NAME, path="/")    # 删除 Cookie（与服务端下发的属性保持一致）
+    resp.delete_cookie(key=AUTH_COOKIE_NAME, path="/")    # 删除浏览器侧 Cookie
     return resp                                           # 返回
 
 @router_auth.get("/whoami")                               # 部署诊断接口：定位反向代理的凭证透传情况
@@ -165,32 +178,36 @@ def api_book(request: Request, payload: dict = Body(default={})):  # 用原始 d
 
 @router_patient.get("/appointments/mine")                 # 我的预约接口
 def api_my_appointments(request: Request):                # 处理查询
-    """患者查看本人预约（按归属账号或登录展示名匹配，演示口径）。
+    """患者查看本人预约（仅按归属账号匹配，不再使用姓名兜底）。
 
-    入参：无（身份来自令牌）。出参：统一结构，data 为脱敏预约列表。
+    入参：无（身份来自 Cookie/令牌）。出参：统一结构，data 为脱敏预约列表。
     失败行为：未登录 401；越权 403。
     """
     identity, err = _guard(request, "view_own_appointment")  # 卡点：患者本人
     if err:                                               # 未通过
         return err                                        # 返回错误
     rows = store.list_appointments()                      # 读全部预约
-    # 关联口径：优先按预约归属账号（谁发起就归谁）；历史数据无归属时按展示名兜底——两种途径都不泄露他人记录
-    mine = [r for r in rows if r.get("owner") == identity["username"]  # 归属账号匹配（新数据主口径）
-            or (not r.get("owner") and r.get("patient_name") == identity.get("display_name"))]  # 无归属旧数据按姓名兜底
+    # 仅按不可变归属账号匹配；姓名相同不能成为访问他人记录的依据。
+    mine = [r for r in rows if r.get("owner") == identity["username"]]
     audit(actor=identity["username"], role=identity["role"], action="VIEW_MINE",  # 调阅留痕
           biz_id="-", resource="appointment", decision="OK")  # 调阅也要留痕
     return ok_response(mask_list([_strip_owner(r) for r in mine]))  # 出口脱敏并剥离内部归属字段
 
 @router_patient.get("/queue/position/{apt_id}")           # 候诊进度接口
 def api_queue_position(apt_id: str, request: Request):    # 处理查询
-    """患者查看候诊进度（前方可视，不做实时承诺）。
+    """患者/护士查看候诊进度（前方可视，不做实时承诺）。
 
     入参：apt_id 预约号。出参：统一结构，data 为位次与更新提示。
-    失败行为：未登录 401；不在队列时 data.position 为 null 并提示。
+    失败行为：未登录 401；患者查询非本人预约 403；不在队列时 data.position 为 null。
     """
     identity, err = _guard(request, "view_queue_position")  # 卡点：患者或护士
     if err:                                               # 未通过
         return err                                        # 返回错误
+    if identity["role"] == "patient":                      # 患者必须只能看本人预约
+        appts = store.list_appointments()                  # 全部预约
+        owned = next((a for a in appts if a.get("apt_id") == apt_id), None)
+        if not owned or owned.get("owner") != identity["username"]:
+            return err_response("FORBIDDEN", "只能查看本人预约的候诊进度", 403)
     q = store._load().get("queue", [])                    # 读队列快照
     ordered = sorted(q, key=lambda r: str(r.get("check_in_time", "")))  # 签到时间排序
     pos = next((i + 1 for i, r in enumerate(ordered) if r.get("apt_id") == apt_id), None)  # 计算位次
@@ -273,7 +290,7 @@ def api_feedback(body: FeedbackBody, request: Request):   # 处理反馈
 AGENT_ACTIONS = {                                         # 智能体 → 所需权限动作映射（RBAC 二级卡点）
     "appointment_verifier": "verify_appointment",         # 核验：护士/管理员
     "flow_forecaster": "view_forecast",                   # 预判：医护/管理员
-    "triage_advisor": "view_recommend",                   # 推荐：护士/医护/管理员
+    "triage_advisor": "generate_recommend",               # 推荐生成：仅护士；避免查看权限被复用为生成权限
     "collab_notifier": "send_notify",                     # 通知：护士
     "knowledge_qa": "kb_qa",                              # 制度问答：四类角色都可问
 }
@@ -322,6 +339,14 @@ def api_agent_run(agent_name: str, body: AgentRunBody, request: Request):  # 处
         return err_response("INPUT_UNSAFE", unsafe_msg, 400)  # 400 中文友好提示
     # 统一红线闸门之二（复D4）：诊疗类问题对所有智能体同一口径拒答，不再只在 knowledge_qa 生效。
     # 放在鉴权之后、智能体执行之前：既不浪费模型调用，也保证越权请求先被权限卡点拦掉。
+    emergency = detect_emergency(query)                   # 急症红旗识别：必须独立于普通诊疗词
+    if emergency:                                         # 命中急症词
+        data = emergency_refusal(agent_name, emergency, store.get_data_version(), trace_id)
+        audit(actor=identity["username"], role=identity["role"], action="ESCALATE_EMERGENCY",
+              biz_id=apt_id or "-", resource=agent_name, data_version=data["data_version"],
+              detail={"trace_id": trace_id, "matched_term": emergency, "agent": agent_name},
+              decision="ESCALATED")
+        return ok_response(data)
     matched = detect_clinical(query)                      # 诊疗词识别
     if matched:                                           # 命中红线
         data = clinical_refusal(agent_name, matched, store.get_data_version(), trace_id)  # 统一拒答结构

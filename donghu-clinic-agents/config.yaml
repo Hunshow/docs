@@ -1,21 +1,23 @@
 # ==============================================================================
 # 东湖门诊中心 · 门诊预约与分诊协作智能体系统 · 全局配置
-# 规范约束：所有密钥、模型地址、路径等敏感/环境相关配置只能写在这里，禁止写死在代码里
+# 规范约束：本文件只保存可公开的运行参数；密钥、口令必须来自未入库的 config.local.yaml 或环境变量
 # ==============================================================================
 
 app:                                  # 应用基础配置段
   name: "东湖门诊预约与分诊协作智能体系统"   # 系统名称，用于接口元信息与审计标识
   host: "127.0.0.1"                   # 服务监听地址：仅本机回环，符合"数据本地保存、不对外上传"红线
   port: 8310                          # 服务监听端口
-  debug: true                         # 调试开关：生产部署前必须改为 false
+  debug: false                        # 调试开关：默认关闭；生产禁止开启
+  enable_docs: false                  # 是否开放 /docs、/redoc、/openapi.json；生产禁止开放
 
-security:                             # 安全配置段（演示用途的密钥，生产环境须替换并独立保管）
-  secret_key: "donghu-demo-secret-key-2026"   # 令牌签名密钥：用于 HMAC 签发/校验登录令牌
+security:                             # 安全配置段
+  secret_key: ""                      # 禁止提交真实密钥：请在 config.local.yaml 或 APP_SECRET_KEY 中提供（至少 32 位）
   token_expire_minutes: 480           # 令牌有效期（分钟）：8 小时，覆盖一个班次
   audit_log_path: "data/audit/audit.jsonl"    # 审计留痕文件：JSONL 追加写，供质控重建处理链
   audit_retention_days: 90            # 审计留存期限：90 天为暂定值，真实期限须按组织规则另行确定
   mask:                               # 敏感信息脱敏规则：未列出的字段原样输出
     name: "name"                      # 姓名字段：输出为 姓+*（如 张*）
+    patient_name: "name"              # 预约记录中的患者姓名字段：必须与 name 同样打码
     phone: "phone"                    # 手机号字段：输出为 前3位+****+后4位
     id_card: "id_card"                # 身份证字段：仅保留前4后2位，其余打码
     medical_no: "medical_no"          # 病历号字段：仅保留后4位
@@ -53,23 +55,7 @@ hermes:                               # Hermes 智能体框架配置段
     - name: "knowledge_qa"            # 制度问答智能体：只答流程口径，资料不足就明确说不知道
       role: "assistant"
 
-demo_users:                           # 演示账号段：仅试点联调用，生产环境必须接入统一身份认证
-  - username: "patient01"             # 患者：可预约、查看进度、接收提醒
-    password: "patient-pwd-01"        # 患者口令（演示值）
-    role: "patient"                   # 角色标识：决定 RBAC 权限范围
-    display_name: "张三"               # 展示名（脱敏后输出）
-  - username: "nurse01"               # 分诊/护士：核验、看队列、确认分诊推荐、发通知
-    password: "nurse-pwd-01"
-    role: "nurse"
-    display_name: "林亦舟"
-  - username: "doctor01"              # 科室医护：看分配队列、就诊信息、流量预警，可反馈异常
-    password: "doctor-pwd-01"
-    role: "dept_staff"
-    display_name: "王济民"
-  - username: "admin01"               # 管理员：配置规则、监控、统计、权限管理
-    password: "admin-pwd-01"
-    role: "admin"
-    display_name: "系统管理员"
+demo_users: []                        # 禁止在此提交账号/口令；演示账号从 config.local.yaml 或 APP_DEMO_USERS_JSON 注入
 
 mock_data:                            # 模拟业务数据段：对接真实 HIS/叫号系统前的占位数据
   appointments_file: "data/mock_appointments.json"  # 预约/队列/排班模拟数据文件

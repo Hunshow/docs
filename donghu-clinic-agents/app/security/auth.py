@@ -5,11 +5,24 @@ import hashlib                                           # 口令摘要
 import base64                                            # 令牌编解码
 import json                                              # 载荷序列化
 import re                                                # 正则：从被代理改写的头部里抽取令牌
+import secrets                                           # 生成不可预测的 jti
+import threading                                         # 吊销表并发保护
 import time                                              # 过期判断
 from fastapi import Request                              # 请求对象：提取令牌
 from typing import Optional, Dict, Any, List             # 类型标注
 from app.config import get_settings                      # 统一配置
 from app.security.audit import audit                     # 审计留痕
+
+
+# 已退出令牌的 {jti: exp}。单进程 MVP 使用内存吊销表；多进程部署需换成 Redis/数据库。
+_REVOKED: Dict[str, int] = {}
+_REVOKED_LOCK = threading.Lock()
+
+
+def _purge_revoked_locked(now: int) -> None:             # 清理已过期吊销项（调用方必须持有锁）
+    expired = [jti for jti, exp in _REVOKED.items() if exp <= now]
+    for jti in expired:
+        _REVOKED.pop(jti, None)
 
 
 def _b64e(data: bytes) -> str:                           # 内部工具：字节转 URL 安全 base64
@@ -51,6 +64,7 @@ def login(username: str, password: str) -> Optional[Dict[str, Any]]:  # 登录�
     expire = now + int(settings.security.get("token_expire_minutes", 480)) * 60  # 过期时间戳
     payload = {"username": username, "role": user.get("role"),  # 载荷：身份与角色
                "display_name": user.get("display_name", ""),    # 展示名（输出时再脱敏）
+               "jti": secrets.token_urlsafe(16),                # 令牌唯一 ID：供退出时吊销
                "iat": now, "exp": expire}                    # 签发与过期时间
     body = _b64e(json.dumps(payload, ensure_ascii=False).encode("utf-8"))  # 载荷编码
     secret = settings.security["secret_key"].encode("utf-8")  # 签名密钥
@@ -77,8 +91,16 @@ def verify_token(token: str) -> Optional[Dict[str, Any]]:  # 校验令牌
         if not hmac.compare_digest(sig, expect):         # 恒时比较防止时序侧信道——安全校验关键点
             return None                                  # 签名不符：令牌被篡改
         payload = json.loads(_b64d(body).decode("utf-8"))  # 解码载荷
-        if int(payload.get("exp", 0)) < int(time.time()):  # 过期检查
+        now = int(time.time())
+        if int(payload.get("exp", 0)) < now:               # 过期检查
             return None                                  # 已过期拒绝
+        jti = str(payload.get("jti") or "")                # 旧格式/无 jti 令牌不接受
+        if not jti:
+            return None
+        with _REVOKED_LOCK:                                # 检查退出吊销表
+            _purge_revoked_locked(now)
+            if jti in _REVOKED:
+                return None
         return payload                                   # 返回身份载荷
     except Exception:                                    # 任何异常都视为令牌无效
         return None                                      # 统一拒绝
@@ -125,19 +147,12 @@ def tokens_from_proxy_jwt(raw: str) -> List[str]:        # 从代理注入的 JW
     except Exception:                                    # 解码/解析失败
         return []                                        # 无候选
 
-def get_identity(request: Request) -> Optional[Dict[str, Any]]:  # 从请求提取身份
-    """从请求头或 Cookie 提取并校验身份，按 Authorization → X-Auth-Token → Cookie 顺序回退。
+def _candidate_tokens(request: Request) -> List[str]:     # 收集请求中所有可能的令牌
+    """按 Authorization → X-Auth-Token → Cookie 顺序收集候选令牌。
 
-    入参：request FastAPI 请求对象。
-    出参：有效返回 {"username","role","display_name"}；未携带/无效返回 None。
-    失败行为：所有通道的所有候选令牌都验签失败时返回 None，由调用方决定 401。
+    浏览器前端只使用 HttpOnly Cookie；Authorization / X-Auth-Token 保留给
+    同源 API 客户端及部署代理兼容场景，所有候选都必须通过 verify_token。
     """
-    # 关键逻辑：为什么要有三个通道
-    # 1) 本地直连时前端只用 Authorization，这是标准做法；
-    # 2) 部署到反向代理后面时，代理会拼接/改写 Authorization 头（实测长度翻倍），
-    #    所以先把头部里所有形如令牌的串都抽出来，逐个验签，而不是死板地按前缀切片；
-    # 3) 另外保留自定义头与 Cookie 两条兜底通道，应对代理直接剥离 Authorization 的情况；
-    # 4) 所有通道、所有候选共用同一个 verify_token，绝不因为“换了个通道”而跳过签名校验。
     candidates: List[str] = []                           # 候选令牌收集器
     auth = (request.headers.get("Authorization", "") or "").strip()  # 通道一：标准 Authorization 头
     candidates.extend(extract_candidates(auth))          # 抽取该头里的候选令牌（兼容代理拼接）
@@ -146,18 +161,50 @@ def get_identity(request: Request) -> Optional[Dict[str, Any]]:  # 从请求提�
         candidates.append(auth)                          # 整段当作候选，仍然要过验签
     candidates.extend(extract_candidates(request.headers.get("X-Auth-Token", "") or ""))  # 通道二：自定义头
     candidates.extend(extract_candidates(request.cookies.get(AUTH_COOKIE_NAME, "") or ""))  # 通道三：Cookie
-    for token in candidates:                             # 逐个候选验签
-        payload = verify_token(token)                    # 验签与过期校验（唯一放行依据）
+    return candidates
+
+
+def get_identity(request: Request) -> Optional[Dict[str, Any]]:  # 从请求提取身份
+    """从请求头或 Cookie 提取并校验身份，按 Authorization → X-Auth-Token → Cookie 顺序回退。
+
+    入参：request FastAPI 请求对象。
+    出参：有效返回 {"username","role","display_name"}；未携带/无效返回 None。
+    失败行为：所有通道的所有候选令牌都验签失败时返回 None，由调用方决定 401。
+    """
+    for token in _candidate_tokens(request):              # 逐个候选验签
+        payload = verify_token(token)                    # 验签、有效期与吊销校验（唯一放行依据）
         if payload is not None:                          # 验签通过
             return {"username": payload.get("username", ""),  # 组装干净的身份对象
                     "role": payload.get("role", ""),      # 角色
                     "display_name": payload.get("display_name", "")}  # 展示名
     return None                                          # 全部失败：视为未登录
 
+
+def revoke_request_tokens(request: Request) -> int:       # 退出登录时吊销当前请求携带的有效令牌
+    """把本次请求中的有效令牌加入内存吊销表；返回吊销数量。
+
+    浏览器退出时会删除 HttpOnly Cookie；同时吊销令牌可防止已泄露的令牌在
+    过期前继续使用。单进程 MVP 的吊销表不跨进程/重启；多进程部署应改用共享存储。
+    """
+    revoked = 0
+    now = int(time.time())
+    for token in _candidate_tokens(request):              # 同样从所有通道收集
+        payload = verify_token(token)                    # 必须是当前有效令牌
+        if payload is None:
+            continue
+        jti = str(payload.get("jti") or "")
+        exp = int(payload.get("exp", 0))
+        if jti:
+            with _REVOKED_LOCK:
+                _purge_revoked_locked(now)
+                _REVOKED[jti] = exp
+            revoked += 1
+    return revoked
+
 # 角色 → 可访问动作白名单：权限矩阵集中在这一处，新增接口必须先在这里登记（RBAC 卡点）
 ROLE_ACTIONS: Dict[str, set] = {                         # 动作粒度的角色权限矩阵
     "patient":   {"book_appointment", "view_own_appointment", "view_queue_position", "receive_notify", "kb_qa"},  # 患者动作
-    "nurse":     {"view_queue", "verify_appointment", "view_recommend", "confirm_recommend", "send_notify", "view_queue_position", "feedback_anomaly", "kb_qa"},  # 分诊/护士动作
+    "nurse":     {"view_queue", "verify_appointment", "view_recommend", "generate_recommend", "confirm_recommend", "send_notify", "view_queue_position", "feedback_anomaly", "kb_qa"},  # 分诊/护士动作
     "dept_staff":{"view_queue", "view_assigned_queue", "view_recommend", "feedback_anomaly", "view_forecast", "kb_qa"},  # 科室医护动作
     "admin":     {"manage_rules", "view_audit", "view_stats", "manage_users", "review_anomaly", "view_queue", "view_recommend", "view_forecast", "kb_qa"},  # 管理员动作
 }

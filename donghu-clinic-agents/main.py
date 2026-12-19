@@ -22,7 +22,13 @@ def create_app() -> FastAPI:                              # 应用工厂
     失败行为：配置非法时 get_settings 抛 RuntimeError，阻止启动。
     """
     settings = get_settings()                             # 读取配置
-    app = FastAPI(title=settings.app.get("name", "门诊协作智能体系统"))  # 创建应用
+    docs_enabled = bool(settings.app.get("enable_docs", False))  # 文档默认关闭，避免公开内部接口面
+    app = FastAPI(                                        # 创建应用
+        title=settings.app.get("name", "门诊协作智能体系统"),
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
+    )
     app.include_router(router_auth)                       # 挂载认证路由
     app.include_router(router_patient)                    # 挂载患者路由
     app.include_router(router_staff)                      # 挂载医护路由
@@ -115,6 +121,27 @@ def create_app() -> FastAPI:                              # 应用工厂
               resource=f"{request.method} {request.url.path}",  # 方法+路径（不含 query/body，避免敏感信息入档）
               decision=f"HTTP_{response.status_code}")    # 记录响应码
         return response                                   # 返回响应
+
+    @app.middleware("http")                               # 安全响应头中间件（放在审计外层）
+    async def security_headers_middleware(request: Request, call_next):
+        """为所有响应添加基础安全头；HTTPS 请求追加 HSTS，API 响应禁止缓存。"""
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        if not docs_enabled:                              # 文档关闭时使用严格 CSP；开启文档时框架文档页需外部资源
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+            )
+        proto = (request.headers.get("x-forwarded-proto", "") or "").split(",")[0].strip().lower()
+        if proto == "https" or request.url.scheme == "https":  # 仅 HTTPS 下发 HSTS
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        if request.url.path.startswith("/api/"):          # 认证/业务 API 不缓存
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
 
     return app                                            # 返回应用
 

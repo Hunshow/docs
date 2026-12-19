@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """阶段验证脚本：使用 TestClient 全链路自测（无需真实端口/Ollama 亦可跑通）。"""  # 脚本说明
+import re                                                 # 从 Set-Cookie 中取令牌（仅测试使用）
+from test_bootstrap import PASSWORDS                      # 必须在导入 main 前注入测试密钥/账号
 from fastapi.testclient import TestClient                 # 进程内测试客户端（httpx 驱动）
 from main import app                                      # 被测应用
 
@@ -26,7 +28,10 @@ def login(username: str, password: str) -> str:           # 登录工具
     """
     r = client.post(f"{BASE}/api/auth/login", json={"username": username, "password": password})  # 调登录接口
     assert r.json().get("ok"), f"登录失败: {username} -> {r.text}"  # 前置断言
-    return r.json()["data"]["token"]                      # 返回令牌
+    assert "token" not in (r.json().get("data") or {}), "登录响应体不得返回令牌"  # P0 令牌不暴露给 JS
+    match = re.search(r"app_token=([^;]+)", r.headers.get("set-cookie", ""))  # 令牌只从 HttpOnly Cookie 取
+    assert match, "登录响应必须设置 app_token Cookie"
+    return match.group(1)                                  # 返回令牌供测试 Header 使用
 
 def auth_header(token: str) -> dict:                      # 请求头工具
     """构造带令牌的请求头。入参 token；出参 {"Authorization": "Bearer ..."}；失败行为无。"""
@@ -44,11 +49,11 @@ check("知识图谱已加载三元组", graph_n > 0, f"triples={graph_n}")    # 
 
 # ---- 2. 四角色登录 ----
 tokens = {}                                               # 令牌容器
-for user, pwd, role in [("patient01", "patient-pwd-01", "patient"),  # 患者
-                        ("nurse01", "nurse-pwd-01", "nurse"),          # 护士
-                        ("doctor01", "doctor-pwd-01", "dept_staff"),   # 医护
-                        ("admin01", "admin-pwd-01", "admin")]:         # 管理员
-    tokens[role] = login(user, pwd)                       # 逐个登录
+for user, role in [("patient01", "patient"),               # 患者
+                   ("nurse01", "nurse"),                   # 护士
+                   ("doctor01", "dept_staff"),              # 医护
+                   ("admin01", "admin")]:                   # 管理员
+    tokens[role] = login(user, PASSWORDS[user])            # 使用每次测试生成的随机口令
 check("四角色登录成功", len(tokens) == 4)                   # 断言登录
 r = client.post(f"{BASE}/api/auth/login", json={"username": "nurse01", "password": "wrong"})  # 错误口令
 check("错误口令被拒绝", r.json()["error"]["code"] == "AUTH_FAILED")  # 断言拒绝
@@ -64,6 +69,8 @@ check("患者预约成功", body.get("ok") is True, f"apt_id={body.get('data', {
 masked = body.get("data", {})                             # 取脱敏数据
 check("手机号已脱敏", "****" in str(masked.get("phone", "")), f"phone={masked.get('phone')}")  # 断言脱敏
 check("病历号已脱敏", str(masked.get("medical_no", "")).startswith("*"), f"medical_no={masked.get('medical_no')}")  # 断言脱敏
+check("患者姓名已脱敏", "*" in str(masked.get("patient_name", "")) and masked.get("patient_name") != "张三",
+      f"patient_name={masked.get('patient_name')}")
 r = client.post(f"{BASE}/api/patient/appointments", headers=auth_header(tokens["nurse"]), json={})  # 护士越权预约
 check("护士不能替患者预约", r.json()["error"]["code"] == "FORBIDDEN")  # 断言越权拦截
 client.cookies.clear()                                   # 关键：登录已下发令牌 Cookie，必须清空才能验证“未登录”分支
@@ -141,7 +148,50 @@ r = client.get(f"{BASE}/api/admin/stats", headers=auth_header(tokens["admin"])) 
 d = r.json().get("data", {})                              # 取统计
 check("统计含推荐确认状态", all(k in d for k in ("recommend_pending", "recommend_confirmed", "data_version")))  # 断言统计
 
-# ---- 9. 汇总 ----
+# ---- 9. 安全整改回归（v1.3） ----
+r = client.get(f"{BASE}/api/patient/queue/position/APT-002", headers=auth_header(tokens["patient"]))
+check("患者不能查询他人候诊位次", r.status_code == 403 and r.json()["error"]["code"] == "FORBIDDEN",
+      f"{r.status_code} {r.text[:80]}")
+r = client.get(f"{BASE}/api/patient/queue/position/APT-001", headers=auth_header(tokens["patient"]))
+check("患者可查询本人候诊位次", r.status_code == 200, str(r.status_code))
+
+for role in ("dept_staff", "admin"):
+    r = client.post(f"{BASE}/api/agents/triage_advisor/run", headers=auth_header(tokens[role]),
+                    json={"query": "生成推荐", "apt_id": "APT-003"})
+    check(f"{role} 不能生成分诊推荐", r.status_code == 403, str(r.status_code))
+
+r = client.post(f"{BASE}/api/agents/knowledge_qa/run", headers=auth_header(tokens["nurse"]),
+                json={"query": "我胸痛得厉害"})
+d = r.json().get("data", {})
+check("急症红旗被识别并升级", d.get("refusal") == "emergency" and d.get("requires_human_confirm") is True,
+      str(d.get("refusal")))
+check("急症响应包含立即急诊指引", "120" in str(d.get("answer")) and "急诊" in str(d.get("answer")),
+      str(d.get("answer"))[:80])
+
+check("调试文档默认关闭", client.get(f"{BASE}/docs").status_code == 404)
+check("whoami 默认关闭", client.get(f"{BASE}/api/auth/whoami").status_code == 404)
+r = client.get(f"{BASE}/api/health")
+headers = r.headers
+check("安全响应头已设置",
+      headers.get("x-content-type-options") == "nosniff" and headers.get("x-frame-options") == "DENY"
+      and "default-src 'self'" in headers.get("content-security-policy", "")
+      and headers.get("cache-control") == "no-store",
+      str(dict(headers))[:160])
+
+session_client = TestClient(app)
+r = session_client.post(f"{BASE}/api/auth/login",
+                        json={"username": "patient01", "password": PASSWORDS["patient01"]})
+match = re.search(r"app_token=([^;]+)", r.headers.get("set-cookie", ""))
+assert match, "测试登录未返回 app_token Cookie"
+session_token = match.group(1)
+r = session_client.get(f"{BASE}/api/auth/me")
+check("Cookie 会话可恢复身份", r.status_code == 200 and r.json()["data"]["username"] == "patient01",
+      str(r.status_code))
+session_client.post(f"{BASE}/api/auth/logout")
+r = session_client.get(f"{BASE}/api/auth/me", headers={"Authorization": f"Bearer {session_token}"})
+check("退出后旧令牌被服务端吊销", r.status_code == 401, str(r.status_code))
+
+# ---- 10. 汇总 ----
 print("\n========== 自测汇总 ==========")                   # 分隔输出
 print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")          # 汇总
 if FAIL:                                                  # 有失败

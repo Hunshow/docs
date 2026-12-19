@@ -5,7 +5,9 @@
 出参：逐条打印 PASS/FAIL，末尾打印汇总；有失败时退出码为 1。
 失败行为：任何断言失败只记录不抛栈，便于一次看全所有问题。
 """
+import re                                                    # 从 Set-Cookie 中取令牌（测试专用）
 import sys                                                   # 退出码
+from test_bootstrap import PASSWORDS                         # 在任何 app 导入前注入测试环境
 from fastapi.testclient import TestClient                    # 进程内测试客户端
 from main import app                                         # 复用应用工厂产物
 
@@ -31,7 +33,12 @@ def login(username: str, password: str) -> str:              # 登录取令牌
     """
     r = client.post("/api/auth/login", json={"username": username, "password": password})  # 调登录
     j = r.json()                                             # 解析统一结构
-    return j["data"]["token"] if j.get("ok") else ""          # 返回令牌或空串
+    if not j.get("ok"):
+        return ""
+    if "token" in (j.get("data") or {}):                     # 响应体不得暴露会话令牌
+        return ""
+    match = re.search(r"app_token=([^;]+)", r.headers.get("set-cookie", ""))
+    return match.group(1) if match else ""                    # 令牌只来自 HttpOnly Cookie
 
 
 def hdr(token: str) -> dict:                                 # 组装鉴权头
@@ -61,10 +68,10 @@ check("健康检查暴露模型状态", "available" in llm, str(llm))
 check("模型可用时模型名非空", (not llm.get("available")) or bool(llm.get("model")), str(llm))
 
 # ---------------- 2. 四角色登录 ----------------
-t_patient = login("patient01", "patient-pwd-01")             # 患者
-t_nurse = login("nurse01", "nurse-pwd-01")                   # 护士
-t_doctor = login("doctor01", "doctor-pwd-01")                # 医护
-t_admin = login("admin01", "admin-pwd-01")                   # 管理员
+t_patient = login("patient01", PASSWORDS["patient01"])       # 患者
+t_nurse = login("nurse01", PASSWORDS["nurse01"])             # 护士
+t_doctor = login("doctor01", PASSWORDS["doctor01"])          # 医护
+t_admin = login("admin01", PASSWORDS["admin01"])             # 管理员
 check("四角色均能登录", all([t_patient, t_nurse, t_doctor, t_admin]))
 
 # ---------------- 3. 患者：预约 + 我的预约 ----------------
