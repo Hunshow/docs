@@ -11,7 +11,8 @@ from pydantic import BaseModel, Field                     # 请求体模型与�
 from app.response import ok_response, ok_json, err_response, err_body  # 统一响应（含带响应头版本）
 from app.security.auth import (login, require_identity, get_identity,  # 鉴权、权限卡点、诊断用身份解析
                                extract_candidates, AUTH_COOKIE_NAME,  # 候选令牌抽取与 Cookie 名
-                               revoke_request_tokens)                  # 退出时吊销令牌
+                               revoke_request_tokens, demo_login,       # 退出时吊销令牌、匿名测试入口
+                               get_demo_login_options)                   # 匿名测试可用角色
 from app.config import get_settings                       # 统一配置：读令牌有效期，不硬编码
 from app.security.mask import mask_record, mask_list      # 脱敏出口
 from app.security.audit import audit, read_audit          # 审计留痕
@@ -53,9 +54,28 @@ class LoginBody(BaseModel):                               # 登录请求体
     username: str                                         # 用户名
     password: str                                         # 口令（仅传输，不落日志）
 
+class DemoLoginBody(BaseModel):                            # 匿名测试入口请求体
+    """匿名测试入口请求体模型。role 仅接受配置白名单内的非管理员角色。"""
+    role: str = Field(default="", max_length=32)          # 患者/护士/科室医护角色
+
 def _request_is_https(request: Request) -> bool:          # 判断当前请求是否为 HTTPS（含网关转发）
     proto = (request.headers.get("x-forwarded-proto", "") or "").split(",")[0].strip().lower()
     return proto == "https" or request.url.scheme == "https"
+
+def _session_response(result: dict, request: Request):    # 统一写会话 Cookie（不把 token 放进响应体）
+    """把已签发的会话写进 HttpOnly Cookie，并返回不含 token 的统一响应。"""
+    identity = {k: v for k, v in result.items() if k != "token"}  # 响应体不得暴露令牌
+    resp = ok_json(identity)                              # 统一结构 + 可写响应头的对象
+    # Cookie 是浏览器会话通道：HttpOnly 防 XSS 读取，SameSite=Lax 防跨站自动提交。
+    # HTTPS 请求（含 X-Forwarded-Proto=https 的网关）才加 Secure，兼容本地 http 演示。
+    resp.set_cookie(key=AUTH_COOKIE_NAME,                 # Cookie 名与后端取用常量保持一致
+                    value=result["token"],                # 令牌只写 Cookie，不进入响应体
+                    httponly=True,                        # 禁止 JS 读取
+                    samesite="lax",                       # 同站请求才自动携带，降低 CSRF 风险
+                    secure=_request_is_https(request),    # HTTPS 下强制 Secure
+                    max_age=int(get_settings().security.get("token_expire_minutes", 480)) * 60,  # 与令牌有效期对齐
+                    path="/")                             # 全站生效
+    return resp                                           # 返回统一结构 + Set-Cookie
 
 @router_auth.post("/login")                               # 登录接口
 def api_login(body: LoginBody, request: Request):         # 处理登录
@@ -67,18 +87,28 @@ def api_login(body: LoginBody, request: Request):         # 处理登录
     result = login(body.username, body.password)          # 调用鉴权模块（内部返回 token 供写 Cookie）
     if result is None:                                    # 失败
         return err_response("AUTH_FAILED", "用户名或口令错误", 401)  # 401
-    identity = {k: v for k, v in result.items() if k != "token"}  # 响应体不得暴露令牌
-    resp = ok_json(identity)                              # 统一结构 + 可写响应头的对象
-    # Cookie 是唯一浏览器会话通道：HttpOnly 防 XSS 读取，SameSite=Lax 防跨站自动提交。
-    # HTTPS 请求（含 X-Forwarded-Proto=https 的网关）才加 Secure，兼容本地 http 演示。
-    resp.set_cookie(key=AUTH_COOKIE_NAME,                 # Cookie 名与后端取用常量保持一致
-                    value=result["token"],                # 令牌只写 Cookie，不进入响应体
-                    httponly=True,                        # 禁止 JS 读取
-                    samesite="lax",                       # 同站请求才自动携带，降低 CSRF 风险
-                    secure=_request_is_https(request),    # HTTPS 下强制 Secure
-                    max_age=int(get_settings().security.get("token_expire_minutes", 480)) * 60,  # 与令牌有效期对齐
-                    path="/")                             # 全站生效
-    return resp                                           # 返回统一结构 + Set-Cookie
+    return _session_response(result, request)             # 返回统一结构 + Set-Cookie
+
+@router_auth.get("/demo-options")                         # 匿名测试入口是否开启及可用角色
+def api_demo_options():                                   # 前端在登录页渲染测试按钮
+    """返回公开测试入口配置；默认关闭，管理员角色永远不出现。
+
+    入参：无。出参：统一结构，data 含 enabled 与 options（role/label）。
+    """
+    options = get_demo_login_options()                    # 已过滤 admin 与无账号角色
+    return ok_response({"enabled": bool(options), "options": options})
+
+@router_auth.post("/demo-login")                          # 匿名测试登录接口
+def api_demo_login(body: DemoLoginBody, request: Request):  # 仅限非管理员白名单角色
+    """按角色创建匿名测试会话；仅当显式配置开启且角色非管理员时可用。
+
+    入参：body{role}。出参：统一结构与 HttpOnly Cookie（不含 token）。
+    失败行为：未开启/角色不允许/无测试账号一律返回 403，不区分原因，避免角色枚举。
+    """
+    result = demo_login(body.role)                        # 鉴权模块双重校验 enabled 与白名单
+    if result is None:                                    # 未开启或角色不允许
+        return err_response("DEMO_LOGIN_FORBIDDEN", "该角色未开放匿名测试入口", 403)
+    return _session_response(result, request)             # 与正常登录相同的安全会话下发
 
 @router_auth.get("/me")                                   # 会话恢复接口
 def api_me(request: Request):                             # 返回当前 Cookie 对应身份

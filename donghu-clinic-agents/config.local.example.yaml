@@ -3,6 +3,12 @@
 # 2. 把 CHANGE_ME 占位值替换为随机强口令/密钥；不要复用曾经提交过的旧口令。
 # 3. 生产环境请通过密钥管理系统或环境变量 APP_SECRET_KEY、APP_DEMO_USERS_JSON 注入。
 
+app:
+  # 仅隔离、无真实数据的公网演示环境可设为 true；生产保持 false。
+  # 匿名入口永远拒绝 admin，管理员仍必须用口令登录。
+  demo_login_enabled: false
+  demo_login_roles: []
+
 security:
   # 故意保持占位短值：复制后未替换时应用会拒绝启动，避免误用示例密钥。
   # 生成命令：python -c "import secrets; print(secrets.token_urlsafe(48))"

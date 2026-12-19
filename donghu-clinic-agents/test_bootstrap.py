@@ -22,5 +22,7 @@ if not os.environ.get("APP_DEMO_USERS_JSON"):
     os.environ["APP_DEMO_USERS_JSON"] = json.dumps(_USERS, ensure_ascii=False)
 os.environ["APP_DEBUG"] = "false"
 os.environ["APP_ENABLE_DOCS"] = "false"
+os.environ["APP_DEMO_LOGIN"] = "false"
+os.environ["APP_DEMO_LOGIN_ROLES"] = ""
 
 PASSWORDS = {u["username"]: u["password"] for u in json.loads(os.environ["APP_DEMO_USERS_JSON"])}

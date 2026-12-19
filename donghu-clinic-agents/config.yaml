@@ -9,6 +9,8 @@ app:                                  # 应用基础配置段
   port: 8310                          # 服务监听端口
   debug: false                        # 调试开关：默认关闭；生产禁止开启
   enable_docs: false                  # 是否开放 /docs、/redoc、/openapi.json；生产禁止开放
+  demo_login_enabled: false           # 是否开放匿名测试入口；仅隔离、合成数据的公网演示环境可开启
+  demo_login_roles: []                # 允许匿名测试的角色白名单（patient/nurse/dept_staff）；admin 永远禁止
 
 security:                             # 安全配置段
   secret_key: ""                      # 禁止提交真实密钥：请在 config.local.yaml 或 APP_SECRET_KEY 中提供（至少 32 位）

@@ -18,6 +18,14 @@ from app.security.audit import audit                     # 审计留痕
 _REVOKED: Dict[str, int] = {}
 _REVOKED_LOCK = threading.Lock()
 
+# 匿名测试入口的硬白名单：即使部署配置误填，admin 也绝不允许匿名登录。
+_DEMO_LOGIN_ALLOWED_ROLES = {"patient", "nurse", "dept_staff"}
+_DEMO_LOGIN_LABELS = {
+    "patient": "患者体验",
+    "nurse": "护士体验",
+    "dept_staff": "科室医护体验",
+}
+
 
 def _purge_revoked_locked(now: int) -> None:             # 清理已过期吊销项（调用方必须持有锁）
     expired = [jti for jti, exp in _REVOKED.items() if exp <= now]
@@ -43,6 +51,26 @@ def hash_password(password: str) -> str:                 # 口令摘要
     secret = get_settings().security["secret_key"]       # 从配置读密钥（禁止写死在代码里）
     return hashlib.sha256((secret + password).encode("utf-8")).hexdigest()  # 加盐摘要
 
+def _issue_session(user: Dict[str, Any], action: str = "LOGIN") -> Dict[str, Any]:
+    """为已确认的账号签发令牌；不负责口令校验，调用方必须已完成身份确认。"""
+    settings = get_settings()                            # 读取配置
+    username = str(user.get("username", ""))            # 账号名
+    now = int(time.time())                               # 当前时间戳（秒）
+    expire = now + int(settings.security.get("token_expire_minutes", 480)) * 60  # 过期时间戳
+    payload = {"username": username, "role": user.get("role"),  # 载荷：身份与角色
+               "display_name": user.get("display_name", ""),    # 展示名（输出时再脱敏）
+               "jti": secrets.token_urlsafe(16),                # 令牌唯一 ID：供退出时吊销
+               "iat": now, "exp": expire}                    # 签发与过期时间
+    body = _b64e(json.dumps(payload, ensure_ascii=False).encode("utf-8"))  # 载荷编码
+    secret = settings.security["secret_key"].encode("utf-8")  # 签名密钥
+    sig = _b64e(hmac.new(secret, body.encode("ascii"), hashlib.sha256).digest())  # HMAC-SHA256 签名
+    token = f"{body}.{sig}"                              # 令牌 = 载荷.签名
+    audit(actor=username, role=user.get("role", "-"), action=action,  # 登录/演示入口动作留痕
+          detail={"ip_hint": "local"})                   # 明细：本地演示无真实 IP
+    return {"token": token, "username": username,        # 返回令牌与身份信息
+            "role": user.get("role"), "display_name": user.get("display_name", "")}
+
+
 def login(username: str, password: str) -> Optional[Dict[str, Any]]:  # 登录校验并签发令牌
     """校验用户名口令，成功则签发 HMAC 签名令牌。
 
@@ -60,20 +88,46 @@ def login(username: str, password: str) -> Optional[Dict[str, Any]]:  # 登录�
         return None                                      # 统一返回失败
     if hash_password(password) != hash_password(user.get("password", "")):  # 口令比对（恒时比较见下）
         return None                                      # 口令错误：拒绝
-    now = int(time.time())                               # 当前时间戳（秒）
-    expire = now + int(settings.security.get("token_expire_minutes", 480)) * 60  # 过期时间戳
-    payload = {"username": username, "role": user.get("role"),  # 载荷：身份与角色
-               "display_name": user.get("display_name", ""),    # 展示名（输出时再脱敏）
-               "jti": secrets.token_urlsafe(16),                # 令牌唯一 ID：供退出时吊销
-               "iat": now, "exp": expire}                    # 签发与过期时间
-    body = _b64e(json.dumps(payload, ensure_ascii=False).encode("utf-8"))  # 载荷编码
-    secret = settings.security["secret_key"].encode("utf-8")  # 签名密钥
-    sig = _b64e(hmac.new(secret, body.encode("ascii"), hashlib.sha256).digest())  # HMAC-SHA256 签名
-    token = f"{body}.{sig}"                              # 令牌 = 载荷.签名
-    audit(actor=username, role=user.get("role", "-"), action="LOGIN",  # 登录动作留痕
-          detail={"ip_hint": "local"})                   # 明细：本地演示无真实 IP
-    return {"token": token, "username": username,        # 返回令牌与身份信息
-            "role": user.get("role"), "display_name": user.get("display_name", "")}
+    return _issue_session(user, "LOGIN")                 # 签发会话令牌
+
+
+def get_demo_login_roles() -> List[str]:                 # 当前允许匿名测试的角色
+    """返回已启用且同时存在对应账号的公开演示角色列表。
+
+    管理员角色永远不在匿名白名单内；配置关闭或无对应账号时返回空列表。
+    """
+    settings = get_settings()
+    if not bool(settings.app.get("demo_login_enabled", False)):
+        return []
+    configured = settings.app.get("demo_login_roles") or []
+    available = {u.get("role") for u in settings.demo_users}
+    result: List[str] = []
+    for role in configured:
+        if (
+            isinstance(role, str)
+            and role in _DEMO_LOGIN_ALLOWED_ROLES
+            and role != "admin"
+            and role in available
+            and role not in result
+        ):
+            result.append(role)
+    return result
+
+
+def get_demo_login_options() -> List[Dict[str, str]]:    # 供前端/接口使用的角色与展示名
+    """返回 [{"role": "...", "label": "..."}]；管理员一律不出现。"""
+    return [{"role": role, "label": _DEMO_LOGIN_LABELS[role]} for role in get_demo_login_roles()]
+
+
+def demo_login(role: str) -> Optional[Dict[str, Any]]:   # 匿名测试入口：仅限非管理员角色
+    """按角色签发测试会话；角色不在配置白名单或为 admin 时返回 None。"""
+    if not role or role not in get_demo_login_roles():    # 双重校验白名单
+        return None
+    settings = get_settings()
+    user = next((u for u in settings.demo_users if u.get("role") == role), None)  # 找到同角色测试账号
+    if user is None:                                     # 无可用账号
+        return None
+    return _issue_session(user, "DEMO_LOGIN")            # 不校验口令，直接签发测试会话
 
 def verify_token(token: str) -> Optional[Dict[str, Any]]:  # 校验令牌
     """校验令牌签名与有效期。
