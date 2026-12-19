@@ -24,21 +24,15 @@
     </div>
   </header>
 
-  <!-- 登录视图：四个演示账号一键登录，避免演示时手敲口令 -->
+  <!-- 登录视图：账号由本地/部署配置注入，页面不内置任何口令 -->
   <main id="view-login" class="wrap">
     <section class="card login-card">
       <h2>登录</h2>
-      <p class="hint">演示账号已预置，点下方任一角色直接进入。口令仅用于本地校验，不上传任何外部服务。</p>
+      <p class="hint">请使用部署环境配置的账号登录。页面不保存或展示任何预置口令，会话通过 HttpOnly Cookie 维持。</p>
       <div class="login-form">
-        <label>用户名<input id="login-user" value="patient01" autocomplete="off" /></label>
-        <label>口令<input id="login-pass" type="password" value="patient-pwd-01" /></label>
+        <label>用户名<input id="login-user" autocomplete="username" /></label>
+        <label>口令<input id="login-pass" type="password" autocomplete="current-password" /></label>
         <button id="btn-login" class="primary">登录</button>
-      </div>
-      <div class="quick">
-        <button class="quick-btn" data-u="patient01" data-p="patient-pwd-01">患者 · 张三</button>
-        <button class="quick-btn" data-u="nurse01" data-p="nurse-pwd-01">分诊护士 · 林亦舟</button>
-        <button class="quick-btn" data-u="doctor01" data-p="doctor-pwd-01">科室医护 · 王济民</button>
-        <button class="quick-btn" data-u="admin01" data-p="admin-pwd-01">管理员</button>
       </div>
       <div id="login-msg" class="msg"></div>   <!-- 登录结果提示位 -->
     </section>

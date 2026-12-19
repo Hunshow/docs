@@ -12,6 +12,13 @@ donghu-clinic-agents/data/mock_appointments.json.bak
 donghu-clinic-agents/data/mock_appointments.json.tmp
 donghu-clinic-agents/data/audit/
 
+# 本地/部署配置：可能包含签名密钥和演示账号口令，禁止入库
+donghu-clinic-agents/config.local.yaml
+donghu-clinic-agents/config.local.yml
+.env
+.env.*
+!.env.example
+
 # 本地临时文件
 *.log
 .DS_Store
