@@ -19,11 +19,12 @@ _REVOKED: Dict[str, int] = {}
 _REVOKED_LOCK = threading.Lock()
 
 # 匿名测试入口的硬白名单：即使部署配置误填，admin 也绝不允许匿名登录。
-_DEMO_LOGIN_ALLOWED_ROLES = {"patient", "nurse", "dept_staff"}
+_DEMO_LOGIN_ALLOWED_ROLES = {"patient", "nurse", "dept_staff", "demo_admin"}
 _DEMO_LOGIN_LABELS = {
     "patient": "患者体验",
     "nurse": "护士体验",
     "dept_staff": "科室医护体验",
+    "demo_admin": "管理员体验（只读）",
 }
 
 
@@ -261,6 +262,7 @@ ROLE_ACTIONS: Dict[str, set] = {                         # 动作粒度的角色
     "nurse":     {"view_queue", "verify_appointment", "view_recommend", "generate_recommend", "confirm_recommend", "send_notify", "view_queue_position", "feedback_anomaly", "kb_qa"},  # 分诊/护士动作
     "dept_staff":{"view_queue", "view_assigned_queue", "view_recommend", "feedback_anomaly", "view_forecast", "kb_qa"},  # 科室医护动作
     "admin":     {"manage_rules", "view_audit", "view_stats", "manage_users", "review_anomaly", "view_queue", "view_recommend", "view_forecast", "kb_qa"},  # 管理员动作
+    "demo_admin": {"view_audit", "view_stats", "view_queue", "view_forecast", "kb_qa"},  # 匿名演示用管理员：只读，无用户/规则/审核管理动作
 }
 
 def check_permission(role: str, action: str) -> bool:    # 权限判定

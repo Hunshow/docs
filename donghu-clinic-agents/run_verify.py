@@ -204,29 +204,38 @@ original_demo_enabled = settings.app.get("demo_login_enabled")
 original_demo_roles = settings.app.get("demo_login_roles")
 try:
     settings.app["demo_login_enabled"] = True
-    settings.app["demo_login_roles"] = ["patient", "nurse", "dept_staff", "admin"]
+    settings.app["demo_login_roles"] = ["patient", "nurse", "dept_staff", "admin", "demo_admin"]
     r = client.get(f"{BASE}/api/auth/demo-options")
     options = r.json().get("data", {}).get("options", [])
-    check("匿名测试只展示三个非管理员角色",
+    check("匿名测试展示三个普通角色和只读管理员角色",
           r.status_code == 200 and r.json()["data"]["enabled"] is True
-          and [o.get("role") for o in options] == ["patient", "nurse", "dept_staff"],
+          and [o.get("role") for o in options] == ["patient", "nurse", "dept_staff", "demo_admin"],
           str(options))
     r = client.post(f"{BASE}/api/auth/demo-login", json={"role": "admin"})
     check("匿名测试永远拒绝管理员", r.status_code == 403 and r.json()["error"]["code"] == "DEMO_LOGIN_FORBIDDEN",
           f"{r.status_code} {r.text[:80]}")
     demo_client = TestClient(app)
     ok_roles = True
-    for role in ("patient", "nurse", "dept_staff"):
+    for role in ("patient", "nurse", "dept_staff", "demo_admin"):
         r = demo_client.post(f"{BASE}/api/auth/demo-login", json={"role": role})
         body = r.json()
         if not (r.status_code == 200 and body.get("ok")
                 and (body.get("data") or {}).get("role") == role
                 and "token" not in (body.get("data") or {})):
             ok_roles = False
-    check("患者/护士/科室医护匿名测试均免口令登录", ok_roles)
+    check("患者/护士/科室医护/只读管理员匿名测试均免口令登录", ok_roles)
     r = demo_client.get(f"{BASE}/api/auth/me")
-    check("匿名测试会话可恢复身份", r.status_code == 200 and r.json()["data"]["role"] == "dept_staff",
+    check("匿名测试会话可恢复身份", r.status_code == 200 and r.json()["data"]["role"] == "demo_admin",
           str(r.status_code))
+    r = demo_client.get(f"{BASE}/api/admin/stats")
+    r2 = demo_client.get(f"{BASE}/api/admin/audit", params={"limit": 5})
+    r3 = demo_client.post(f"{BASE}/api/agents/flow_forecaster/run", json={"query": "测试预判"})
+    check("只读管理员可查看统计、审计与流量预判",
+          r.status_code == 200 and r2.status_code == 200 and r3.status_code == 200,
+          f"{r.status_code}/{r2.status_code}/{r3.status_code}")
+    r = demo_client.post(f"{BASE}/api/agents/triage_advisor/run",
+                         json={"query": "生成推荐", "apt_id": "APT-003"})
+    check("只读管理员不能生成分诊推荐", r.status_code == 403, str(r.status_code))
 finally:
     settings.app["demo_login_enabled"] = original_demo_enabled
     settings.app["demo_login_roles"] = original_demo_roles

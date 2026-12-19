@@ -5,7 +5,8 @@
 
 app:
   # 仅隔离、无真实数据的公网演示环境可设为 true；生产保持 false。
-  # 匿名入口永远拒绝 admin，管理员仍必须用口令登录。
+  # 匿名入口永远拒绝 admin；如需管理员体验，使用只读的 demo_admin 账号/角色。
+  # 示例：demo_login_roles: ["patient", "nurse", "dept_staff", "demo_admin"]
   demo_login_enabled: false
   demo_login_roles: []
 
@@ -32,3 +33,7 @@ demo_users:
     password: "CHANGE_ME_ADMIN_PASSWORD"
     role: "admin"
     display_name: "系统管理员"
+  - username: "demo_admin"
+    password: "CHANGE_ME_DEMO_ADMIN_PASSWORD"
+    role: "demo_admin"
+    display_name: "测试管理员"
