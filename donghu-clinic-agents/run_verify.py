@@ -4,6 +4,7 @@ import re                                                 # 从 Set-Cookie 中�
 from test_bootstrap import PASSWORDS                      # 必须在导入 main 前注入测试密钥/账号
 from fastapi.testclient import TestClient                 # 进程内测试客户端（httpx 驱动）
 from main import app                                      # 被测应用
+from app.config import get_settings                       # 测试内切换匿名测试入口配置
 
 BASE = "http://testserver"                                # TestClient 假基址（不发起真实网络）
 PASS, FAIL = [], []                                       # 用例结果收集器
@@ -191,7 +192,46 @@ session_client.post(f"{BASE}/api/auth/logout")
 r = session_client.get(f"{BASE}/api/auth/me", headers={"Authorization": f"Bearer {session_token}"})
 check("退出后旧令牌被服务端吊销", r.status_code == 401, str(r.status_code))
 
-# ---- 10. 汇总 ----
+# ---- 11. 匿名测试入口 ----
+r = client.get(f"{BASE}/api/auth/demo-options")
+check("匿名测试入口默认关闭", r.status_code == 200 and r.json()["data"]["enabled"] is False,
+      str(r.json().get("data")))
+r = client.post(f"{BASE}/api/auth/demo-login", json={"role": "patient"})
+check("匿名测试关闭时登录被拒", r.status_code == 403, str(r.status_code))
+
+settings = get_settings()
+original_demo_enabled = settings.app.get("demo_login_enabled")
+original_demo_roles = settings.app.get("demo_login_roles")
+try:
+    settings.app["demo_login_enabled"] = True
+    settings.app["demo_login_roles"] = ["patient", "nurse", "dept_staff", "admin"]
+    r = client.get(f"{BASE}/api/auth/demo-options")
+    options = r.json().get("data", {}).get("options", [])
+    check("匿名测试只展示三个非管理员角色",
+          r.status_code == 200 and r.json()["data"]["enabled"] is True
+          and [o.get("role") for o in options] == ["patient", "nurse", "dept_staff"],
+          str(options))
+    r = client.post(f"{BASE}/api/auth/demo-login", json={"role": "admin"})
+    check("匿名测试永远拒绝管理员", r.status_code == 403 and r.json()["error"]["code"] == "DEMO_LOGIN_FORBIDDEN",
+          f"{r.status_code} {r.text[:80]}")
+    demo_client = TestClient(app)
+    ok_roles = True
+    for role in ("patient", "nurse", "dept_staff"):
+        r = demo_client.post(f"{BASE}/api/auth/demo-login", json={"role": role})
+        body = r.json()
+        if not (r.status_code == 200 and body.get("ok")
+                and (body.get("data") or {}).get("role") == role
+                and "token" not in (body.get("data") or {})):
+            ok_roles = False
+    check("患者/护士/科室医护匿名测试均免口令登录", ok_roles)
+    r = demo_client.get(f"{BASE}/api/auth/me")
+    check("匿名测试会话可恢复身份", r.status_code == 200 and r.json()["data"]["role"] == "dept_staff",
+          str(r.status_code))
+finally:
+    settings.app["demo_login_enabled"] = original_demo_enabled
+    settings.app["demo_login_roles"] = original_demo_roles
+
+# ---- 12. 汇总 ----
 print("\n========== 自测汇总 ==========")                   # 分隔输出
 print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")          # 汇总
 if FAIL:                                                  # 有失败

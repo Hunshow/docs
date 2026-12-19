@@ -118,6 +118,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .login-card { max-width: 520px; margin: 40px auto; }
 .login-form { display: flex; gap: 10px; align-items: flex-end; margin-bottom: 16px; }
 .login-form label { flex: 1; }
+.demo-login { margin-top: 14px; padding-top: 12px; border-top: 1px dashed #e2e8f0; }
 .quick { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .quick-btn { height: 38px; background: #f8fafc; }
 

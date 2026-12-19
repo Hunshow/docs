@@ -206,6 +206,21 @@ async function doLogin(username, password) {
   enterApp();                                                        // 进入业务界面；令牌仅存在于 HttpOnly Cookie
 }
 
+/** 匿名测试入口登录。入参 role；出参无（失败在登录提示位显示）。 */
+async function demoLogin(role) {
+  const msg = document.getElementById("login-msg");                   // 提示位
+  const j = await api("/auth/demo-login", "POST", { role });          // 调匿名测试登录接口
+  if (!j.ok) {                                                       // 失败
+    msg.className = "msg err";                                       // 红色
+    msg.textContent = (j.error && j.error.msg) || "测试入口暂不可用";  // 文案
+    return;                                                          // 结束
+  }
+  S.role = j.data.role;                                              // 存角色
+  S.username = j.data.username;                                      // 存账号
+  S.display = j.data.display_name;                                   // 存展示名
+  enterApp();                                                        // 进入业务界面
+}
+
 /** 进入业务界面：渲染身份、页签、默认面板。入参无；出参无。 */
 function enterApp() {
   document.getElementById("view-login").hidden = true;               // 隐藏登录
@@ -547,6 +562,28 @@ function boot() {
   document.getElementById("btn-audit").onclick = loadAudit;            // 调阅审计
 
   restoreSession();                                                    // 用 HttpOnly Cookie 恢复会话
+  loadDemoOptions();                                                   // 查询公开测试入口（默认关闭）
+}
+
+/** 查询并渲染匿名测试入口；服务端未开启时不显示任何按钮。 */
+async function loadDemoOptions() {
+  const box = document.getElementById("demo-login");
+  const holder = document.getElementById("demo-buttons");
+  if (!box || !holder) return;
+  try {
+    const r = await fetch("/api/auth/demo-options", { credentials: "same-origin" });
+    const j = await r.json();
+    const options = (j && j.ok && j.data && j.data.enabled) ? (j.data.options || []) : [];
+    if (!options.length) { box.hidden = true; holder.innerHTML = ""; return; }
+    holder.innerHTML = options.map(o =>
+      `<button class="quick-btn" data-role="${esc(o.role)}">${esc(o.label)}</button>`).join("");
+    holder.querySelectorAll(".quick-btn").forEach(b => {               // 绑定测试角色按钮
+      b.onclick = () => demoLogin(b.dataset.role);
+    });
+    box.hidden = false;                                                // 服务端开启后显示
+  } catch (e) {
+    box.hidden = true;                                                 // 网络异常时保持隐藏
+  }
 }
 
 /** 刷新页面后通过 /api/auth/me 恢复会话；Cookie 由浏览器自动携带。 */

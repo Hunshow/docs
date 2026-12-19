@@ -73,6 +73,14 @@ class Settings:                                             # 配置对象：集
             raw.setdefault("security", {})["secret_key"] = env_secret
         raw.setdefault("app", {})["debug"] = _env_bool("APP_DEBUG", bool(raw.get("app", {}).get("debug", False)))
         raw["app"]["enable_docs"] = _env_bool("APP_ENABLE_DOCS", bool(raw["app"].get("enable_docs", False)))
+        raw["app"]["demo_login_enabled"] = _env_bool(
+            "APP_DEMO_LOGIN", bool(raw["app"].get("demo_login_enabled", False))
+        )
+        env_demo_roles = os.environ.get("APP_DEMO_LOGIN_ROLES")  # 逗号分隔角色白名单
+        if env_demo_roles is not None:
+            raw["app"]["demo_login_roles"] = [
+                item.strip() for item in env_demo_roles.split(",") if item.strip()
+            ]
 
         env_users = os.environ.get("APP_DEMO_USERS_JSON")    # 部署/测试可直接注入账号列表
         if env_users:

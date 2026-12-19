@@ -15,7 +15,7 @@
       <span class="logo">东</span>              <!-- 品牌标识 -->
       <div>
         <h1>东湖门诊中心 · 预约与分诊协作</h1>
-        <p class="sub">智能辅助平台 · 推荐均需人工确认 · 数据本地保存</p>
+        <p class="sub">智能辅助平台 · 推荐均需人工确认 · 演示环境请勿录入真实患者信息</p>
       </div>
     </div>
     <div class="who">
@@ -28,13 +28,17 @@
   <main id="view-login" class="wrap">
     <section class="card login-card">
       <h2>登录</h2>
-      <p class="hint">请使用部署环境配置的账号登录。页面不保存或展示任何预置口令，会话通过 HttpOnly Cookie 维持。</p>
+      <p class="hint">公开演示环境可直接使用下方测试入口；管理员功能不开放匿名测试。账号登录仅用于授权测试和管理员，页面不保存或展示任何预置口令。</p>
       <div class="login-form">
         <label>用户名<input id="login-user" autocomplete="username" /></label>
         <label>口令<input id="login-pass" type="password" autocomplete="current-password" /></label>
         <button id="btn-login" class="primary">登录</button>
       </div>
       <div id="login-msg" class="msg"></div>   <!-- 登录结果提示位 -->
+      <div id="demo-login" class="demo-login" hidden>
+        <p class="hint">匿名测试入口：选择角色直接体验（合成数据，请勿录入真实患者信息；管理员/审计不开放）。</p>
+        <div class="quick" id="demo-buttons"></div>
+      </div>
     </section>
   </main>
 
