@@ -13,6 +13,7 @@ _USERS = [
     {"username": "nurse01", "password": secrets.token_urlsafe(18), "role": "nurse", "display_name": "林亦舟"},
     {"username": "doctor01", "password": secrets.token_urlsafe(18), "role": "dept_staff", "display_name": "王济民"},
     {"username": "admin01", "password": secrets.token_urlsafe(18), "role": "admin", "display_name": "系统管理员"},
+    {"username": "demo_admin", "password": secrets.token_urlsafe(18), "role": "demo_admin", "display_name": "测试管理员"},
 ]
 
 # 外部若已配置真实测试环境，优先使用外部密钥/账号；但安全默认项固定关闭，保证回归可判定。

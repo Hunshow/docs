@@ -38,10 +38,16 @@ const TABS = {
     { id: "forecast", label: "流量预判" },
     { id: "qa", label: "制度问答" },
   ],
+  demo_admin: [
+    { id: "admin", label: "统计与审计" },
+    { id: "queue", label: "队列总览" },
+    { id: "forecast", label: "流量预判" },
+    { id: "qa", label: "制度问答" },
+  ],
 };
 
 /* 角色中文名 */
-const ROLE_CN = { patient: "患者", nurse: "分诊/护士", dept_staff: "科室医护", admin: "管理员" };
+const ROLE_CN = { patient: "患者", nurse: "分诊/护士", dept_staff: "科室医护", admin: "管理员", demo_admin: "管理员（只读）" };
 
 /* ---------------- 基础工具 ---------------- */
 
